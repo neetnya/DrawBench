@@ -7,9 +7,9 @@ use std::path::Path;
 pub struct TagVocabulary {
     pub model_name: String,
     pub entries: Vec<TagEntry>,
-    pub rating_count: usize,
-    pub general_start: usize,
-    pub character_start: usize,
+    rating_indices: Vec<usize>,
+    general_indices: Vec<usize>,
+    character_indices: Vec<usize>,
     raw_names: HashSet<String>,
     display_to_raw: HashMap<String, String>,
 }
@@ -79,25 +79,16 @@ impl TagVocabulary {
             }
         }
 
-        let mut rating_count = 0usize;
-        while rating_count < entries.len() && entries[rating_count].category == 9 {
-            rating_count += 1;
-        }
-
-        let mut general_start: Option<usize> = None;
-        let mut character_start = entries.len();
+        let mut rating_indices = Vec::new();
+        let mut general_indices = Vec::with_capacity(entries.len());
+        let mut character_indices = Vec::new();
         for (i, e) in entries.iter().enumerate() {
-            if general_start.is_none() && e.category == 0 {
-                general_start = Some(i);
+            match e.category {
+                9 => rating_indices.push(i),
+                0 => general_indices.push(i),
+                4 => character_indices.push(i),
+                _ => {}
             }
-            if e.category == 4 {
-                character_start = i;
-                break;
-            }
-        }
-        let general_start = general_start.unwrap_or(rating_count);
-        if character_start < general_start {
-            character_start = entries.len();
         }
 
         let model_name = csv_path
@@ -109,9 +100,9 @@ impl TagVocabulary {
         Ok(Self {
             model_name,
             entries,
-            rating_count,
-            general_start,
-            character_start,
+            rating_indices,
+            general_indices,
+            character_indices,
             raw_names,
             display_to_raw,
         })
@@ -130,8 +121,8 @@ impl TagVocabulary {
         let char_thr = options.character_threshold as f32;
         let gen_thr = options.threshold as f32;
 
-        // 角色标签优先，再通用标签
-        for i in self.character_start..self.entries.len() {
+        // 角色标签优先，再通用标签（严格按 CSV category 列筛选）
+        for &i in &self.character_indices {
             let p = probs[i];
             if p > char_thr {
                 hits.push(TagHit {
@@ -142,8 +133,7 @@ impl TagVocabulary {
             }
         }
 
-        let general_end = self.character_start.min(self.entries.len());
-        for i in self.general_start..general_end {
+        for &i in &self.general_indices {
             let p = probs[i];
             if p > gen_thr {
                 hits.push(TagHit {
@@ -156,7 +146,7 @@ impl TagVocabulary {
 
         let mut rating = String::new();
         let mut rating_score = 0.0_f32;
-        for i in 0..self.rating_count.min(probs.len()) {
+        for &i in &self.rating_indices {
             if probs[i] > rating_score {
                 rating_score = probs[i];
                 rating = self.entries[i].name.clone();

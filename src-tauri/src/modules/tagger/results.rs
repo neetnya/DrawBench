@@ -142,14 +142,17 @@ impl ResultWriter {
         if g.loaded {
             return;
         }
-        g.loaded = true;
 
         if !self.csv_path.is_file() {
+            g.loaded = true;
+            g.load_failed = false;
             return;
         }
 
         match fs::read_to_string(&self.csv_path) {
             Ok(content) => {
+                g.loaded = true;
+                g.load_failed = false;
                 let text = content.trim_start_matches('\u{feff}');
                 for raw in text.lines() {
                     if raw.trim().is_empty() {
@@ -217,15 +220,28 @@ impl ResultWriter {
             Uuid::new_v4().simple()
         ));
         fs::write(&tmp, out.as_bytes()).map_err(|e| format!("写入临时 CSV 失败：{e}"))?;
-        if let Err(e) = fs::rename(&tmp, &self.csv_path) {
-            let _ = fs::remove_file(&self.csv_path);
-            if let Err(e2) = fs::rename(&tmp, &self.csv_path) {
-                let _ = fs::remove_file(&tmp);
-                return Err(format!("替换 results.csv 失败：{e} / {e2}"));
+        let mut last_err = None;
+        for attempt in 0..4 {
+            match fs::rename(&tmp, &self.csv_path) {
+                Ok(()) => {
+                    g.dirty = false;
+                    return Ok(());
+                }
+                Err(e) => {
+                    last_err = Some(e);
+                    if attempt < 3 {
+                        std::thread::sleep(std::time::Duration::from_millis(
+                            35 * (attempt as u64 + 1),
+                        ));
+                    }
+                }
             }
         }
-        g.dirty = false;
-        Ok(())
+        let _ = fs::remove_file(&tmp);
+        Err(format!(
+            "替换 results.csv 失败（文件可能正被占用）：{}",
+            last_err.map(|e| e.to_string()).unwrap_or_default()
+        ))
     }
 }
 
@@ -260,11 +276,11 @@ fn key_from_path(p: &Path) -> String {
 }
 
 fn make_key(dir: &str, file: &str) -> String {
-    format!(
-        "{}\u{0001}{}",
-        dir.trim_end_matches(&['\\', '/'][..]).to_ascii_lowercase(),
-        file.to_ascii_lowercase()
-    )
+    let norm_dir = dir
+        .replace('/', "\\")
+        .trim_end_matches('\\')
+        .to_ascii_lowercase();
+    format!("{norm_dir}\u{0001}{}", file.to_ascii_lowercase())
 }
 
 fn csv_escape(value: &str) -> String {

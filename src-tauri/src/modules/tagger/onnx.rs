@@ -2,27 +2,29 @@ use crate::core::paths::AppPaths;
 use ort::session::builder::GraphOptimizationLevel;
 use ort::session::{Session, SessionInputValue};
 use ort::value::{Tensor, ValueType};
+use parking_lot::Mutex;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
 
-static ORT_INIT: OnceLock<Result<(), String>> = OnceLock::new();
+static ORT_INITIALIZED: Mutex<bool> = Mutex::new(false);
 
 /// 动态定位并初始化 onnxruntime 动态库（便携目录优先，避免误加载 Windows System32 的精简版 stub）。
+/// 若首次未找到 DLL 不永久缓存错误，用户补放 onnxruntime.dll 后即可直接重试成功。
 pub fn ensure_ort_initialized() -> Result<(), String> {
-    ORT_INIT
-        .get_or_init(|| {
-            let Some(dll) = find_onnxruntime_lib() else {
-                return Err(
-                    "未找到 onnxruntime.dll，请将 x64 版 onnxruntime.dll 放到程序根目录或 models/ 下（或设置环境变量 ORT_DYLIB_PATH）。"
-                        .into(),
-                );
-            };
-            ort::init_from(dll.to_string_lossy().as_ref())
-                .commit()
-                .map_err(|e| format!("初始化 ONNX Runtime 失败（{}）：{e}", dll.display()))?;
-            Ok(())
-        })
-        .clone()
+    let mut inited = ORT_INITIALIZED.lock();
+    if *inited {
+        return Ok(());
+    }
+    let Some(dll) = find_onnxruntime_lib() else {
+        return Err(
+            "未找到 onnxruntime.dll，请将 x64 版 onnxruntime.dll 放到程序根目录或 models/ 下（或设置环境变量 ORT_DYLIB_PATH）。"
+                .into(),
+        );
+    };
+    ort::init_from(dll.to_string_lossy().as_ref())
+        .commit()
+        .map_err(|e| format!("初始化 ONNX Runtime 失败（{}）：{e}", dll.display()))?;
+    *inited = true;
+    Ok(())
 }
 
 fn find_onnxruntime_lib() -> Option<PathBuf> {
@@ -93,8 +95,18 @@ impl OnnxTagger {
             Some(inp) => {
                 let size = match &inp.input_type {
                     ValueType::Tensor { shape, .. } => {
-                        if shape.len() == 4 && shape[1] > 0 {
-                            shape[1] as usize
+                        if shape.len() == 4 {
+                            if shape[1] == 3 && shape[3] != 3 {
+                                return Err(format!(
+                                    "不支持 NCHW 布局的 ONNX 模型（输入形状 {:?}），请使用标准 WD14 NHWC 模型。",
+                                    shape
+                                ));
+                            }
+                            if shape[1] >= 32 {
+                                shape[1] as usize
+                            } else {
+                                448
+                            }
                         } else {
                             448
                         }

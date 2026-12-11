@@ -259,13 +259,18 @@ fn dump_scores(
                 );
             }
         }
-        let name = file
+        let base_name = file
             .file_name()
             .and_then(|s| s.to_str())
             .unwrap_or("")
             .to_string();
-        eprintln!("{name}  {w}x{h}  {}ms", sw.elapsed().as_millis());
-        root.insert(name, Value::Object(scores));
+        let key = if root.contains_key(&base_name) {
+            file.to_string_lossy().to_string()
+        } else {
+            base_name
+        };
+        eprintln!("{key}  {w}x{h}  {}ms", sw.elapsed().as_millis());
+        root.insert(key, Value::Object(scores));
     }
 
     let text = serde_json::to_string_pretty(&Value::Object(root))

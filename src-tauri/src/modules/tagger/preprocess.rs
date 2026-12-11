@@ -1,7 +1,13 @@
 use crate::core::image_prep::decode_oriented_image;
 use fast_image_resize::images::Image;
 use fast_image_resize::{FilterType, PixelType, ResizeAlg, ResizeOptions, Resizer};
+use image::DynamicImage;
+use std::cell::RefCell;
 use std::path::Path;
+
+thread_local! {
+    static WD14_RESIZER: RefCell<Resizer> = RefCell::new(Resizer::new());
+}
 
 /// 图片解码 + 预处理：完全对齐 SmilingWolf WD 系列模型的输入约定：
 /// decode(带 EXIF 方向) -> 白底 Alpha 混合 -> 等比 Lanczos3 缩放 -> 白底居中补边 -> BGR float32 (NHWC, 0~255)
@@ -13,22 +19,28 @@ pub fn prepare_wd14_input(path: &Path, size: usize) -> Result<(Vec<f32>, u32, u3
         return Err("图片尺寸无效".into());
     }
 
-    // 透明底图片按白底做 Alpha 混合，并输出 RGB8 供 SIMD Lanczos3 缩放
-    let rgba = img.to_rgba8();
-    let mut rgb_raw = Vec::with_capacity((src_w as usize) * (src_h as usize) * 3);
-    for px in rgba.pixels() {
-        let a = px[3] as u32;
-        if a == 255 {
-            rgb_raw.push(px[0]);
-            rgb_raw.push(px[1]);
-            rgb_raw.push(px[2]);
-        } else {
-            let inv = 255 - a;
-            rgb_raw.push(((px[0] as u32 * a + 255 * inv + 127) / 255) as u8);
-            rgb_raw.push(((px[1] as u32 * a + 255 * inv + 127) / 255) as u8);
-            rgb_raw.push(((px[2] as u32 * a + 255 * inv + 127) / 255) as u8);
+    // 已经是不透明 RGB8 时直通跳过 RGBA 转换；带透明通道时按白底做 Alpha 混合
+    let rgb_raw = match img {
+        DynamicImage::ImageRgb8(rgb) => rgb.into_raw(),
+        other => {
+            let rgba = other.to_rgba8();
+            let mut buf = Vec::with_capacity((src_w as usize) * (src_h as usize) * 3);
+            for px in rgba.pixels() {
+                let a = px[3] as u32;
+                if a == 255 {
+                    buf.push(px[0]);
+                    buf.push(px[1]);
+                    buf.push(px[2]);
+                } else {
+                    let inv = 255 - a;
+                    buf.push(((px[0] as u32 * a + 255 * inv + 127) / 255) as u8);
+                    buf.push(((px[1] as u32 * a + 255 * inv + 127) / 255) as u8);
+                    buf.push(((px[2] as u32 * a + 255 * inv + 127) / 255) as u8);
+                }
+            }
+            buf
         }
-    }
+    };
 
     let ratio = size as f64 / (src_w.max(src_h) as f64);
     let new_w = ((src_w as f64 * ratio).round() as usize).clamp(1, size) as u32;
@@ -40,11 +52,12 @@ pub fn prepare_wd14_input(path: &Path, size: usize) -> Result<(Vec<f32>, u32, u3
         let src_view = Image::from_vec_u8(src_w, src_h, rgb_raw, PixelType::U8x3)
             .map_err(|e| format!("构造源图失败：{e}"))?;
         let mut dst_view = Image::new(new_w, new_h, PixelType::U8x3);
-        let mut resizer = Resizer::new();
         let opts = ResizeOptions::new().resize_alg(ResizeAlg::Convolution(FilterType::Lanczos3));
-        resizer
-            .resize(&src_view, &mut dst_view, Some(&opts))
-            .map_err(|e| format!("Lanczos3 缩放失败：{e}"))?;
+        WD14_RESIZER.with(|cell| {
+            cell.borrow_mut()
+                .resize(&src_view, &mut dst_view, Some(&opts))
+                .map_err(|e| format!("Lanczos3 缩放失败：{e}"))
+        })?;
         dst_view.into_vec()
     };
 
@@ -57,13 +70,14 @@ pub fn prepare_wd14_input(path: &Path, size: usize) -> Result<(Vec<f32>, u32, u3
 
     for y in 0..nh {
         let dst_y = offset_y + y;
+        let src_row = y * nw * 3;
+        let dst_row = (dst_y * size + offset_x) * 3;
         for x in 0..nw {
-            let src_idx = (y * nw + x) * 3;
-            let dst_idx = (dst_y * size + (offset_x + x)) * 3;
-            // RGB -> BGR
-            tensor[dst_idx] = resized_rgb[src_idx + 2] as f32;
-            tensor[dst_idx + 1] = resized_rgb[src_idx + 1] as f32;
-            tensor[dst_idx + 2] = resized_rgb[src_idx] as f32;
+            let s = src_row + x * 3;
+            let d = dst_row + x * 3;
+            tensor[d] = resized_rgb[s + 2] as f32;
+            tensor[d + 1] = resized_rgb[s + 1] as f32;
+            tensor[d + 2] = resized_rgb[s] as f32;
         }
     }
 

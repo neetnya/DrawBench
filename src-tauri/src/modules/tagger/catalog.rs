@@ -114,9 +114,26 @@ pub fn guess_model_sources(app_dir: &Path) -> Vec<String> {
         );
     }
 
+    let own_models = app_dir.join("models");
+    let own_models_canon = fs::canonicalize(&own_models).ok();
+    let is_own_models = |p: &Path| -> bool {
+        if let (Some(ref oc), Ok(pc)) = (&own_models_canon, fs::canonicalize(p)) {
+            return &pc == oc;
+        }
+        p.to_string_lossy()
+            .replace('/', "\\")
+            .trim_end_matches('\\')
+            .eq_ignore_ascii_case(
+                own_models
+                    .to_string_lossy()
+                    .replace('/', "\\")
+                    .trim_end_matches('\\'),
+            )
+    };
+
     candidates
         .into_iter()
-        .filter(|d| !scan_models(d).is_empty())
+        .filter(|d| !is_own_models(d) && !scan_models(d).is_empty())
         .map(|d| d.to_string_lossy().to_string())
         .collect()
 }

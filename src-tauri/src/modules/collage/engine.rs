@@ -246,23 +246,45 @@ pub fn run_collage_blocking(
         keys.chunks(rows_per_sheet).map(|c| c.to_vec()).collect()
     };
 
-    let width: u32 = if grid_mode {
-        gap * (grid_cols as u32 + 1) + grid_cols as u32 * tile
+    let width_u64: u64 = if grid_mode {
+        (gap as u64)
+            .saturating_mul(grid_cols as u64 + 1)
+            .saturating_add((grid_cols as u64).saturating_mul(tile as u64))
     } else {
-        gap * (models.len() as u32 + 1) + models.len() as u32 * tile
+        (gap as u64)
+            .saturating_mul(models.len() as u64 + 1)
+            .saturating_add((models.len() as u64).saturating_mul(tile as u64))
     };
 
-    let max_height: u32 = if grid_mode {
-        let cell_h = header_height + tile;
-        let top_offset = gap + if req.show_labels && !req.flat { label_height } else { 0 };
-        top_offset + grid_rows as u32 * (cell_h + gap)
+    let max_height_u64: u64 = if grid_mode {
+        let cell_h = header_height as u64 + tile as u64;
+        let top_offset = gap as u64 + if req.show_labels && !req.flat { label_height as u64 } else { 0 };
+        top_offset.saturating_add((grid_rows as u64).saturating_mul(cell_h + gap as u64))
     } else {
         groups
             .iter()
-            .map(|g| header_height + g.len() as u32 * (label_height + tile + gap) + gap)
+            .map(|g| {
+                (header_height as u64)
+                    .saturating_add((g.len() as u64).saturating_mul(label_height as u64 + tile as u64 + gap as u64))
+                    .saturating_add(gap as u64)
+            })
             .max()
-            .unwrap_or(tile)
+            .unwrap_or(tile as u64)
     };
+
+    const MAX_CANVAS_PIXELS: u64 = 450_000_000;
+    if !req.dry_run
+        && (width_u64 > u32::MAX as u64
+            || max_height_u64 > u32::MAX as u64
+            || width_u64.saturating_mul(max_height_u64) > MAX_CANVAS_PIXELS)
+    {
+        return Err(format!(
+            "单张拼图尺寸过大（{width_u64}×{max_height_u64} px），请减小单元格边长或设置较小的每张行数。"
+        ));
+    }
+
+    let width = width_u64.min(u32::MAX as u64) as u32;
+    let max_height = max_height_u64.min(u32::MAX as u64) as u32;
 
     if grid_mode {
         emit_log(format!(
@@ -662,42 +684,37 @@ fn prepare_tile(path: &Path, tile: u32, fit_cover: bool) -> Result<RgbImage, Str
         return Err("图片尺寸无效".into());
     }
 
-    // 透明底合成到 TILE_BACKGROUND
-    let rgba = img.to_rgba8();
-    let mut rgb_raw = Vec::with_capacity(w as usize * h as usize * 3);
-    for px in rgba.pixels() {
-        let a = px[3] as u32;
-        if a == 255 {
-            rgb_raw.push(px[0]);
-            rgb_raw.push(px[1]);
-            rgb_raw.push(px[2]);
-        } else {
-            let inv = 255 - a;
-            rgb_raw.push(((px[0] as u32 * a + TILE_BACKGROUND[0] as u32 * inv + 127) / 255) as u8);
-            rgb_raw.push(((px[1] as u32 * a + TILE_BACKGROUND[1] as u32 * inv + 127) / 255) as u8);
-            rgb_raw.push(((px[2] as u32 * a + TILE_BACKGROUND[2] as u32 * inv + 127) / 255) as u8);
+    // 已经是不透明 RGB8 时直通跳过 RGBA 转换；带透明通道时合成到 TILE_BACKGROUND
+    let rgb_raw = match img {
+        image::DynamicImage::ImageRgb8(rgb) => rgb.into_raw(),
+        other => {
+            let rgba = other.to_rgba8();
+            let mut buf = Vec::with_capacity(w as usize * h as usize * 3);
+            for px in rgba.pixels() {
+                let a = px[3] as u32;
+                if a == 255 {
+                    buf.push(px[0]);
+                    buf.push(px[1]);
+                    buf.push(px[2]);
+                } else {
+                    let inv = 255 - a;
+                    buf.push(((px[0] as u32 * a + TILE_BACKGROUND[0] as u32 * inv + 127) / 255) as u8);
+                    buf.push(((px[1] as u32 * a + TILE_BACKGROUND[1] as u32 * inv + 127) / 255) as u8);
+                    buf.push(((px[2] as u32 * a + TILE_BACKGROUND[2] as u32 * inv + 127) / 255) as u8);
+                }
+            }
+            buf
         }
-    }
+    };
 
     if fit_cover {
-        let scale = (tile as f64 / w as f64).max(tile as f64 / h as f64);
-        let scaled_w = ((w as f64 * scale).round() as u32).max(tile);
-        let scaled_h = ((h as f64 * scale).round() as u32).max(tile);
-        let scaled = resize_rgb_lanczos3(w, h, rgb_raw, scaled_w, scaled_h)?;
-        let crop_x = (scaled_w - tile) / 2;
-        let crop_y = (scaled_h - tile) / 2;
-        let mut out = RgbImage::new(tile, tile);
-        for cy in 0..tile {
-            for cx in 0..tile {
-                let src_idx = (((crop_y + cy) * scaled_w + (crop_x + cx)) * 3) as usize;
-                out.put_pixel(
-                    cx,
-                    cy,
-                    Rgb([scaled[src_idx], scaled[src_idx + 1], scaled[src_idx + 2]]),
-                );
-            }
-        }
-        return Ok(out);
+        // 直接在源图坐标系中计算居中裁剪框，一步缩放到 tile×tile，避免超长/超宽图先放大导致爆内存
+        let side = (w.min(h)) as f64;
+        let crop_x = (w as f64 - side) * 0.5;
+        let crop_y = (h as f64 - side) * 0.5;
+        let resized = resize_rgb_lanczos3_cropped(w, h, rgb_raw, tile, tile, Some((crop_x, crop_y, side, side)))?;
+        return RgbImage::from_raw(tile, tile, resized)
+            .ok_or_else(|| "构造裁剪图块失败".into());
     }
 
     // contain 模式：不放大超过原图，居中贴在 TILE_BACKGROUND 画布上
@@ -709,40 +726,50 @@ fn prepare_tile(path: &Path, tile: u32, fit_cover: bool) -> Result<RgbImage, Str
     let resized = if new_w == w && new_h == h {
         rgb_raw
     } else {
-        resize_rgb_lanczos3(w, h, rgb_raw, new_w, new_h)?
+        resize_rgb_lanczos3_cropped(w, h, rgb_raw, new_w, new_h, None)?
     };
 
     let mut canvas = RgbImage::from_pixel(tile, tile, Rgb(TILE_BACKGROUND));
-    let ox = (tile - new_w) / 2;
-    let oy = (tile - new_h) / 2;
-    for cy in 0..new_h {
-        for cx in 0..new_w {
-            let src_idx = ((cy * new_w + cx) * 3) as usize;
-            canvas.put_pixel(
-                ox + cx,
-                oy + cy,
-                Rgb([resized[src_idx], resized[src_idx + 1], resized[src_idx + 2]]),
-            );
-        }
+    let ox = ((tile - new_w) / 2) as usize;
+    let oy = ((tile - new_h) / 2) as usize;
+    let nw = new_w as usize;
+    let nh = new_h as usize;
+    let dst_stride = tile as usize * 3;
+    let src_stride = nw * 3;
+    let dst_buf = canvas.as_mut();
+    for cy in 0..nh {
+        let src_off = cy * src_stride;
+        let dst_off = (oy + cy) * dst_stride + ox * 3;
+        dst_buf[dst_off..dst_off + src_stride]
+            .copy_from_slice(&resized[src_off..src_off + src_stride]);
     }
     Ok(canvas)
 }
 
-fn resize_rgb_lanczos3(
+std::thread_local! {
+    static COLLAGE_RESIZER: std::cell::RefCell<Resizer> = std::cell::RefCell::new(Resizer::new());
+}
+
+fn resize_rgb_lanczos3_cropped(
     src_w: u32,
     src_h: u32,
     src_bytes: Vec<u8>,
     dst_w: u32,
     dst_h: u32,
+    crop: Option<(f64, f64, f64, f64)>,
 ) -> Result<Vec<u8>, String> {
     let src = Image::from_vec_u8(src_w, src_h, src_bytes, PixelType::U8x3)
         .map_err(|e| format!("创建缩放源图失败：{e}"))?;
     let mut dst = Image::new(dst_w, dst_h, PixelType::U8x3);
-    let mut resizer = Resizer::new();
-    let opts = ResizeOptions::new().resize_alg(ResizeAlg::Convolution(FilterType::Lanczos3));
-    resizer
-        .resize(&src, &mut dst, Some(&opts))
-        .map_err(|e| format!("Lanczos3 缩放失败：{e}"))?;
+    let mut opts = ResizeOptions::new().resize_alg(ResizeAlg::Convolution(FilterType::Lanczos3));
+    if let Some((cx, cy, cw, ch)) = crop {
+        opts = opts.crop(cx, cy, cw, ch);
+    }
+    COLLAGE_RESIZER.with(|cell| {
+        cell.borrow_mut()
+            .resize(&src, &mut dst, Some(&opts))
+            .map_err(|e| format!("Lanczos3 缩放失败：{e}"))
+    })?;
     Ok(dst.into_vec())
 }
 
@@ -751,22 +778,26 @@ fn blit_rgb(dst: &mut RgbImage, src: &RgbImage, ox: u32, oy: u32) {
     let sh = src.height();
     let dw = dst.width();
     let dh = dst.height();
-    for y in 0..sh {
-        let dy = oy + y;
-        if dy >= dh {
-            break;
-        }
-        for x in 0..sw {
-            let dx = ox + x;
-            if dx >= dw {
-                break;
-            }
-            dst.put_pixel(dx, dy, *src.get_pixel(x, y));
-        }
+    if ox >= dw || oy >= dh {
+        return;
+    }
+    let copy_w = sw.min(dw - ox) as usize;
+    let copy_h = sh.min(dh - oy) as usize;
+    let row_bytes = copy_w * 3;
+    let src_stride = sw as usize * 3;
+    let dst_stride = dw as usize * 3;
+    let ox_bytes = ox as usize * 3;
+    let src_raw = src.as_raw();
+    let dst_raw = dst.as_mut();
+    for y in 0..copy_h {
+        let s = y * src_stride;
+        let d = (oy as usize + y) * dst_stride + ox_bytes;
+        dst_raw[d..d + row_bytes].copy_from_slice(&src_raw[s..s + row_bytes]);
     }
 }
 
 fn save_sheet(sheet: &RgbImage, output_path: &Path, fmt: &str, quality: u8) -> Result<(), String> {
+    use std::io::Write;
     let file = File::create(output_path)
         .map_err(|e| format!("创建输出文件失败（{}）：{e}", output_path.display()))?;
     let mut writer = BufWriter::new(file);
@@ -774,14 +805,17 @@ fn save_sheet(sheet: &RgbImage, output_path: &Path, fmt: &str, quality: u8) -> R
     match fmt {
         "jpg" => JpegEncoder::new_with_quality(&mut writer, quality)
             .write_image(sheet.as_raw(), sheet.width(), sheet.height(), ColorType::Rgb8.into())
-            .map_err(|e| format!("编码 JPEG 失败：{e}")),
+            .map_err(|e| format!("编码 JPEG 失败：{e}"))?,
         "webp" => WebPEncoder::new_lossless(&mut writer)
             .write_image(sheet.as_raw(), sheet.width(), sheet.height(), ColorType::Rgb8.into())
-            .map_err(|e| format!("编码 WebP 失败：{e}")),
+            .map_err(|e| format!("编码 WebP 失败：{e}"))?,
         _ => PngEncoder::new(&mut writer)
             .write_image(sheet.as_raw(), sheet.width(), sheet.height(), ColorType::Rgb8.into())
-            .map_err(|e| format!("编码 PNG 失败：{e}")),
+            .map_err(|e| format!("编码 PNG 失败：{e}"))?,
     }
+    writer
+        .flush()
+        .map_err(|e| format!("写入输出文件失败（{}）：{e}", output_path.display()))
 }
 
 fn build_index(
