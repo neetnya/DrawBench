@@ -165,15 +165,11 @@ pub fn build_workflow_json(
     };
     let final_positive = merge_prompt(&config.positive_template, &combined_queue, POSITIVE_PLACEHOLDER);
 
-    let final_negative = if override_negative_prompt.trim().is_empty() {
-        clean_prompt_fragment(&config.negative_template)
-    } else {
-        merge_prompt(
-            &config.negative_template,
-            &clean_prompt_fragment(override_negative_prompt),
-            NEGATIVE_PLACEHOLDER,
-        )
-    };
+    let final_negative = merge_prompt(
+        &config.negative_template,
+        &clean_prompt_fragment(override_negative_prompt),
+        NEGATIVE_PLACEHOLDER,
+    );
 
     let pos_id = alloc_id();
     root.insert(
@@ -433,6 +429,24 @@ pub fn import_from_json(json_text: &str, default_name: &str) -> Result<WorkflowA
         cfg.scheduler = read_str(sampler, "scheduler", "normal");
         cfg.denoise = read_f64(sampler, "denoise", 1.0);
 
+        // 优先从 KSampler 的 positive / negative 连线解析正负提示词节点（兼容标准 ComfyUI 导出）
+        if let Some(pos_id) = read_link_id(sampler.get("inputs").and_then(|i| i.get("positive"))) {
+            if let Some(node) = root.get(&pos_id).and_then(|v| v.as_object()) {
+                let text = clean_prompt_fragment(&read_str(node, "text", ""));
+                if !text.is_empty() {
+                    cfg.positive_template = text;
+                }
+            }
+        }
+        if let Some(neg_id) = read_link_id(sampler.get("inputs").and_then(|i| i.get("negative"))) {
+            if let Some(node) = root.get(&neg_id).and_then(|v| v.as_object()) {
+                let text = clean_prompt_fragment(&read_str(node, "text", ""));
+                if !text.is_empty() {
+                    cfg.negative_template = text;
+                }
+            }
+        }
+
         let mut lora_chain = Vec::new();
         let mut visited = HashSet::new();
         let mut cur = read_link_id(sampler.get("inputs").and_then(|i| i.get("model")));
@@ -492,9 +506,9 @@ pub fn import_from_json(json_text: &str, default_name: &str) -> Result<WorkflowA
             .unwrap_or("");
         let text = clean_prompt_fragment(&read_str(node, "text", ""));
         let lower = title.to_ascii_lowercase();
-        if lower.contains("positive") {
+        if lower.contains("positive") && cfg.positive_template.is_empty() {
             cfg.positive_template = text;
-        } else if lower.contains("negative") {
+        } else if lower.contains("negative") && cfg.negative_template.is_empty() {
             cfg.negative_template = text;
         }
     }
@@ -508,14 +522,15 @@ fn merge_prompt(template: &str, incoming: &str, placeholder: &str) -> String {
     if clean_tpl.is_empty() {
         return clean_in;
     }
-    if clean_in.is_empty() {
-        return clean_tpl;
-    }
 
     let tpl_lower = clean_tpl.to_ascii_lowercase();
     let ph_lower = placeholder.to_ascii_lowercase();
     if !tpl_lower.contains(&ph_lower) {
-        return join_prompt_parts(&clean_tpl, &clean_in);
+        return if clean_in.is_empty() {
+            clean_tpl
+        } else {
+            join_prompt_parts(&clean_tpl, &clean_in)
+        };
     }
 
     let mut out = String::with_capacity(clean_tpl.len() + clean_in.len());
@@ -527,7 +542,14 @@ fn merge_prompt(template: &str, incoming: &str, placeholder: &str) -> String {
         start = idx + placeholder.len();
     }
     out.push_str(&clean_tpl[start..]);
-    clean_prompt_fragment(&out)
+    // 清理占位符被替空后可能残留的连续逗号
+    let normalized = out
+        .split(',')
+        .map(|part| part.trim())
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join(", ");
+    clean_prompt_fragment(&normalized)
 }
 
 fn clean_prompt_fragment(text: &str) -> String {

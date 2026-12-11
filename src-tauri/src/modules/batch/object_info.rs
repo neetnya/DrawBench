@@ -108,17 +108,25 @@ pub async fn fetch_catalog(base_url: &str) -> ObjectInfoResponse {
         .build()
         .unwrap_or_else(|_| Client::new());
 
-    let (checkpoints, unets, dtypes, clips, clip_types, vaes, loras, samplers, schedulers) = tokio::join!(
-        fetch_node_options(&http, &normalized, "CheckpointLoaderSimple", "ckpt_name"),
-        fetch_node_options(&http, &normalized, "UNETLoader", "unet_name"),
-        fetch_node_options(&http, &normalized, "UNETLoader", "weight_dtype"),
-        fetch_node_options(&http, &normalized, "CLIPLoader", "clip_name"),
-        fetch_node_options(&http, &normalized, "CLIPLoader", "type"),
-        fetch_node_options(&http, &normalized, "VAELoader", "vae_name"),
-        fetch_node_options(&http, &normalized, "LoraLoader", "lora_name"),
-        fetch_node_options(&http, &normalized, "KSampler", "sampler_name"),
-        fetch_node_options(&http, &normalized, "KSampler", "scheduler"),
+    // 每个唯一节点类仅请求一次 /object_info（6 次代替 9 次）
+    let (ckpt_doc, unet_doc, clip_doc, vae_doc, lora_doc, sampler_doc) = tokio::join!(
+        fetch_node_json(&http, &normalized, "CheckpointLoaderSimple"),
+        fetch_node_json(&http, &normalized, "UNETLoader"),
+        fetch_node_json(&http, &normalized, "CLIPLoader"),
+        fetch_node_json(&http, &normalized, "VAELoader"),
+        fetch_node_json(&http, &normalized, "LoraLoader"),
+        fetch_node_json(&http, &normalized, "KSampler"),
     );
+
+    let checkpoints = extract_node_options(ckpt_doc.as_ref(), "CheckpointLoaderSimple", "ckpt_name");
+    let unets = extract_node_options(unet_doc.as_ref(), "UNETLoader", "unet_name");
+    let dtypes = extract_node_options(unet_doc.as_ref(), "UNETLoader", "weight_dtype");
+    let clips = extract_node_options(clip_doc.as_ref(), "CLIPLoader", "clip_name");
+    let clip_types = extract_node_options(clip_doc.as_ref(), "CLIPLoader", "type");
+    let vaes = extract_node_options(vae_doc.as_ref(), "VAELoader", "vae_name");
+    let loras = extract_node_options(lora_doc.as_ref(), "LoraLoader", "lora_name");
+    let samplers = extract_node_options(sampler_doc.as_ref(), "KSampler", "sampler_name");
+    let schedulers = extract_node_options(sampler_doc.as_ref(), "KSampler", "scheduler");
 
     let got_samplers = !samplers.is_empty();
     let catalog = ComfyOptionsCatalog {
@@ -182,23 +190,21 @@ pub async fn fetch_lora_options(base_url: &str, model_only: bool) -> Vec<String>
     } else {
         "LoraLoader"
     };
-    fetch_node_options(&http, &normalized, cls, "lora_name").await
+    let doc = fetch_node_json(&http, &normalized, cls).await;
+    extract_node_options(doc.as_ref(), cls, "lora_name")
 }
 
-async fn fetch_node_options(
-    http: &Client,
-    base_url: &str,
-    node_class: &str,
-    input_field: &str,
-) -> Vec<String> {
+async fn fetch_node_json(http: &Client, base_url: &str, node_class: &str) -> Option<Value> {
     let url = format!("{base_url}/object_info/{node_class}");
-    let Ok(resp) = http.get(url).send().await else {
-        return Vec::new();
-    };
+    let resp = http.get(url).send().await.ok()?;
     if !resp.status().is_success() {
-        return Vec::new();
+        return None;
     }
-    let Ok(root) = resp.json::<Value>().await else {
+    resp.json::<Value>().await.ok()
+}
+
+fn extract_node_options(root: Option<&Value>, node_class: &str, input_field: &str) -> Vec<String> {
+    let Some(root) = root else {
         return Vec::new();
     };
     let Some(field_spec) = root

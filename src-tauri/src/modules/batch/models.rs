@@ -278,6 +278,8 @@ impl BatchSettings {
                 });
             }
         }
+        // 迁移后清空旧字段，防止已删除的 LoRA 或已清空的触发词在下次保存时复活
+        self.lora_trigger_words.clear();
 
         // 确保工作流里引用的 LoRA 也在全局库里可见
         let wf_loras: Vec<(String, f64, f64)> = self

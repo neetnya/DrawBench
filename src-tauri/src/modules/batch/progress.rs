@@ -1,4 +1,4 @@
-use crate::core::comfy::ComfyClient;
+use crate::core::comfy::{ComfyClient, HistoryStatus};
 use futures_util::StreamExt;
 use parking_lot::Mutex;
 use serde::Serialize;
@@ -25,9 +25,12 @@ pub struct BatchProgressSnapshot {
 
 struct MonitorInner {
     tracked: HashMap<String, String>,
+    tracked_order: Vec<String>,
+    poll_cursor: usize,
     completed: HashSet<String>,
     failed: HashSet<String>,
     pre_finished: HashSet<String>,
+    pre_failed: HashMap<String, String>,
     expected_total: usize,
     submission_closed: bool,
     ws_connected: bool,
@@ -56,9 +59,12 @@ impl ComfyProgressMonitor {
             client,
             inner: Arc::new(Mutex::new(MonitorInner {
                 tracked: HashMap::new(),
+                tracked_order: Vec::new(),
+                poll_cursor: 0,
                 completed: HashSet::new(),
                 failed: HashSet::new(),
                 pre_finished: HashSet::new(),
+                pre_failed: HashMap::new(),
                 expected_total,
                 submission_closed: false,
                 ws_connected: false,
@@ -111,7 +117,7 @@ impl ComfyProgressMonitor {
             }
         }
 
-        // 启动 2.5s /history 兜底核对循环
+        // 启动 2.5s /history 兜底核对循环（按提交顺序轮转，防止部分任务饥饿）
         let me = self.clone();
         let cancel = self.cancel.clone();
         tokio::spawn(async move {
@@ -120,19 +126,22 @@ impl ComfyProgressMonitor {
                     _ = cancel.cancelled() => break,
                     _ = tokio::time::sleep(Duration::from_millis(2500)) => {
                         if me.is_all_done() {
+                            me.done_notify.notify_waiters();
                             break;
                         }
-                        let pending = me.get_pending_prompt_ids();
-                        if pending.is_empty() {
+                        let batch = me.next_poll_batch(4);
+                        if batch.is_empty() {
                             me.check_all_done();
                             continue;
                         }
-                        for id in pending.into_iter().take(4) {
+                        for id in batch {
                             if cancel.is_cancelled() {
                                 return;
                             }
-                            if me.client.is_done(&id).await {
-                                me.mark_completed(&id);
+                            match me.client.check_history(&id).await {
+                                HistoryStatus::Completed => me.mark_completed(&id),
+                                HistoryStatus::Failed(reason) => me.mark_failed(&id, reason),
+                                HistoryStatus::Pending => {}
                             }
                         }
                     }
@@ -147,17 +156,28 @@ impl ComfyProgressMonitor {
         if prompt_id.trim().is_empty() {
             return;
         }
-        let completed_early = {
+        let (early_done, early_err) = {
             let mut g = self.inner.lock();
-            g.tracked.insert(prompt_id.clone(), workflow_name);
-            if g.pre_finished.remove(&prompt_id) {
+            if !g.tracked.contains_key(&prompt_id) {
+                g.tracked_order.push(prompt_id.clone());
+            }
+            g.tracked.insert(prompt_id.clone(), workflow_name.clone());
+
+            if let Some(reason) = g.pre_failed.remove(&prompt_id) {
+                g.pre_finished.remove(&prompt_id);
+                g.failed.insert(prompt_id);
+                (true, Some((workflow_name, reason)))
+            } else if g.pre_finished.remove(&prompt_id) {
                 g.completed.insert(prompt_id);
-                true
+                (true, None)
             } else {
-                false
+                (false, None)
             }
         };
-        if completed_early {
+        if let Some((wf, reason)) = early_err {
+            (self.on_error)(wf, reason);
+        }
+        if early_done {
             self.check_all_done();
         }
         self.emit_snapshot();
@@ -168,6 +188,8 @@ impl ComfyProgressMonitor {
             let mut g = self.inner.lock();
             g.submission_closed = true;
             g.expected_total = g.tracked.len();
+            g.pre_finished.clear();
+            g.pre_failed.clear();
         }
         self.check_all_done();
         self.emit_snapshot();
@@ -175,11 +197,34 @@ impl ComfyProgressMonitor {
 
     pub fn get_pending_prompt_ids(&self) -> Vec<String> {
         let g = self.inner.lock();
-        g.tracked
-            .keys()
+        g.tracked_order
+            .iter()
             .filter(|id| !g.completed.contains(*id) && !g.failed.contains(*id))
             .cloned()
             .collect()
+    }
+
+    fn next_poll_batch(&self, max_count: usize) -> Vec<String> {
+        let mut g = self.inner.lock();
+        let pending: Vec<String> = g
+            .tracked_order
+            .iter()
+            .filter(|id| !g.completed.contains(*id) && !g.failed.contains(*id))
+            .cloned()
+            .collect();
+        if pending.is_empty() {
+            g.poll_cursor = 0;
+            return Vec::new();
+        }
+        let len = pending.len();
+        let start = g.poll_cursor % len;
+        let take = max_count.min(len);
+        let mut out = Vec::with_capacity(take);
+        for i in 0..take {
+            out.push(pending[(start + i) % len].clone());
+        }
+        g.poll_cursor = (start + take) % len;
+        out
     }
 
     pub fn stop(&self) {
@@ -189,13 +234,17 @@ impl ComfyProgressMonitor {
 
     pub async fn wait_for_completion(&self, external_cancel: &CancellationToken) -> BatchProgressSnapshot {
         loop {
+            // 先注册并启用 Notify 再检查 is_all_done()，避免漏唤醒死锁
+            let notified = self.done_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             if self.is_all_done() {
                 break;
             }
             tokio::select! {
                 _ = external_cancel.cancelled() => break,
                 _ = self.cancel.cancelled() => break,
-                _ = self.done_notify.notified() => {}
+                _ = &mut notified => {}
             }
         }
         self.build_snapshot()
@@ -217,6 +266,9 @@ impl ComfyProgressMonitor {
             "execution_start" => {
                 if let Some(pid) = prompt_id.filter(|s| !s.is_empty()) {
                     let mut g = self.inner.lock();
+                    if g.submission_closed && !g.tracked.contains_key(pid) {
+                        return;
+                    }
                     g.active_prompt_id = Some(pid.to_string());
                     g.current_step = 0;
                     g.max_step = 0;
@@ -232,6 +284,9 @@ impl ComfyProgressMonitor {
                     }
                 } else if let Some(pid) = prompt_id.filter(|s| !s.is_empty()) {
                     let mut g = self.inner.lock();
+                    if g.submission_closed && !g.tracked.contains_key(pid) {
+                        return;
+                    }
                     if g.active_prompt_id.as_deref() != Some(pid) {
                         g.active_prompt_id = Some(pid.to_string());
                         g.current_step = 0;
@@ -247,7 +302,14 @@ impl ComfyProgressMonitor {
                 {
                     let mut g = self.inner.lock();
                     if let Some(pid) = prompt_id.filter(|s| !s.is_empty()) {
+                        if g.submission_closed && !g.tracked.contains_key(pid) {
+                            return;
+                        }
                         g.active_prompt_id = Some(pid.to_string());
+                    } else if let Some(active) = g.active_prompt_id.as_deref() {
+                        if g.submission_closed && !g.tracked.contains_key(active) {
+                            return;
+                        }
                     }
                     g.current_step = val;
                     g.max_step = max;
@@ -282,8 +344,10 @@ impl ComfyProgressMonitor {
                 } else {
                     false
                 }
-            } else {
+            } else if !g.submission_closed {
                 g.pre_finished.insert(prompt_id.to_string());
+                false
+            } else {
                 false
             };
             if g.active_prompt_id.as_deref() == Some(prompt_id) {
@@ -304,6 +368,10 @@ impl ComfyProgressMonitor {
             let (ch, wf) = if let Some(name) = g.tracked.get(prompt_id).cloned() {
                 g.completed.remove(prompt_id);
                 (g.failed.insert(prompt_id.to_string()), name)
+            } else if !g.submission_closed {
+                g.pre_finished.remove(prompt_id);
+                g.pre_failed.insert(prompt_id.to_string(), reason.clone());
+                (false, String::new())
             } else {
                 (false, String::new())
             };

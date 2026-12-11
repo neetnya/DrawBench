@@ -614,8 +614,16 @@ pub fn roll(options: &GachaOptions, engine_dir: &Path) -> GachaRunOutcome {
         }
 
         if has_attire {
+            let has_outfits = !outfits_lists.is_empty();
+            let has_tb = !tops_lists.is_empty() || !bottoms_lists.is_empty();
             let mode = if options.attire_mode == RANDOM_CHOICE {
-                if rng.gen_bool(0.5) {
+                if has_outfits && has_tb {
+                    if rng.gen_bool(0.5) {
+                        OUTFITS_CHOICE
+                    } else {
+                        TOPS_BOTTOMS_CHOICE
+                    }
+                } else if has_outfits {
                     OUTFITS_CHOICE
                 } else {
                     TOPS_BOTTOMS_CHOICE
@@ -661,8 +669,16 @@ pub fn roll(options: &GachaOptions, engine_dir: &Path) -> GachaRunOutcome {
         }
 
         if has_action {
+            let has_posture = !posture_lists.is_empty();
+            let has_gestures = !gestures_lists.is_empty();
             let mode = if options.action_mode == RANDOM_CHOICE {
-                if rng.gen_bool(0.5) {
+                if has_posture && has_gestures {
+                    if rng.gen_bool(0.5) {
+                        POSTURE_CHOICE
+                    } else {
+                        GESTURES_CHOICE
+                    }
+                } else if has_posture {
                     POSTURE_CHOICE
                 } else {
                     GESTURES_CHOICE
@@ -695,8 +711,16 @@ pub fn roll(options: &GachaOptions, engine_dir: &Path) -> GachaRunOutcome {
         }
 
         if has_scene {
+            let has_loc = !locations_lists.is_empty();
+            let has_bg = !backgrounds_lists.is_empty();
             let mode = if options.scene_mode == RANDOM_CHOICE {
-                if rng.gen_bool(0.5) {
+                if has_loc && has_bg {
+                    if rng.gen_bool(0.5) {
+                        LOCATIONS_CHOICE
+                    } else {
+                        BACKGROUNDS_CHOICE
+                    }
+                } else if has_loc {
                     LOCATIONS_CHOICE
                 } else {
                     BACKGROUNDS_CHOICE

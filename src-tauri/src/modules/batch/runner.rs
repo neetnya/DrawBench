@@ -91,7 +91,8 @@ pub async fn run_batch(
     }
 
     let count_per_prompt = req.count_per_prompt.clamp(1, 500);
-    let client = ComfyClient::new(&req.base_url, None);
+    let client_id = format!("DrawBench-{}", uuid::Uuid::new_v4().simple());
+    let client = ComfyClient::new(&req.base_url, Some(&client_id));
 
     let queue_status = client.get_queue().await;
     if !queue_status.reachable {
@@ -131,10 +132,12 @@ pub async fn run_batch(
         .img2img_max_long_edge
         .unwrap_or(settings.img2img_max_long_edge)
         .max(64) as u32;
-    let i2i_denoise = req
-        .img2img_denoise
-        .unwrap_or(settings.img2img_denoise)
-        .clamp(0.0, 1.0);
+    let raw_denoise = req.img2img_denoise.unwrap_or(settings.img2img_denoise);
+    let i2i_denoise = if raw_denoise.is_finite() {
+        raw_denoise.clamp(0.0, 1.0)
+    } else {
+        settings.img2img_denoise.clamp(0.0, 1.0)
+    };
 
     let mut prepared_i2i: Vec<Option<Img2ImgInput>> = Vec::new();
     if raw_i2i_paths.is_empty() {
@@ -152,7 +155,10 @@ pub async fn run_batch(
             .await
             .map_err(|e| format!("图像预处理线程异常：{e}"))??;
 
-            let uploaded = client.upload_image(prepared.png_bytes).await?;
+            let uploaded = tokio::select! {
+                _ = cancel.cancelled() => return Err("已取消。".into()),
+                res = client.upload_image(prepared.png_bytes) => res?,
+            };
             emit_log(format!(
                 "[INFO] 参考图已就绪：{uploaded}（输出 {}×{}，对齐 {}×{}，重绘强度 {:.2}）",
                 prepared.plan.width,
@@ -172,17 +178,23 @@ pub async fn run_batch(
     }
 
     // 若勾选了临时 LoRA 队列，则展开为 (工作流, 附加 LoRA) 列表
-    let effective_workflows: Vec<WorkflowApiConfig> = if req.queued_loras.is_empty() {
+    let clean_queued_loras: Vec<String> = req
+        .queued_loras
+        .iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let effective_workflows: Vec<WorkflowApiConfig> = if clean_queued_loras.is_empty() {
         workflows
     } else {
         let mut expanded = Vec::new();
         for wf in &workflows {
-            for lora_name in &req.queued_loras {
+            for lora_name in &clean_queued_loras {
                 let mut clone = wf.clone();
                 let profile = settings
                     .lora_profiles
                     .iter()
-                    .find(|p| p.lora_name.trim().eq_ignore_ascii_case(lora_name.trim()));
+                    .find(|p| p.lora_name.trim().eq_ignore_ascii_case(lora_name));
                 let (sm, sc) = match profile {
                     Some(p) => (p.default_strength_model, p.default_strength_clip),
                     None => {
@@ -190,14 +202,16 @@ pub async fn run_batch(
                         (s, s)
                     }
                 };
-                if !clone
+                if let Some(existing) = clone
                     .loras
-                    .iter()
-                    .any(|l| l.lora_name.trim().eq_ignore_ascii_case(lora_name.trim()))
+                    .iter_mut()
+                    .find(|l| l.lora_name.trim().eq_ignore_ascii_case(lora_name))
                 {
+                    existing.enabled = true;
+                } else {
                     clone.loras.push(LoraConfigItem {
                         enabled: true,
-                        lora_name: lora_name.trim().to_string(),
+                        lora_name: lora_name.clone(),
                         strength_model: sm,
                         strength_clip: sc,
                     });
@@ -264,7 +278,10 @@ pub async fn run_batch(
                         i2i.as_ref(),
                     );
 
-                    let res = client.submit(json_payload).await;
+                    let res = tokio::select! {
+                        _ = cancel.cancelled() => break 'outer,
+                        r = client.submit(json_payload) => r,
+                    };
                     if res.is_ok() {
                         submitted += 1;
                         if let Some(pid) = res.prompt_id {

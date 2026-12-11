@@ -31,6 +31,13 @@ impl ComfySubmitResult {
     }
 }
 
+#[derive(Debug, Clone)]
+pub enum HistoryStatus {
+    Pending,
+    Completed,
+    Failed(String),
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ComfyQueueStatus {
@@ -243,7 +250,7 @@ impl ComfyClient {
         );
         let Ok(resp) = self
             .http
-            .get(url)
+            .head(url)
             .timeout(Duration::from_secs(8))
             .send()
             .await
@@ -257,7 +264,7 @@ impl ComfyClient {
             .get(reqwest::header::CONTENT_TYPE)
             .and_then(|v| v.to_str().ok())
             .map(|ct| ct.to_ascii_lowercase().starts_with("image/"))
-            .unwrap_or(false)
+            .unwrap_or(true)
     }
 
     pub async fn interrupt(&self) -> bool {
@@ -285,7 +292,7 @@ impl ComfyClient {
             .unwrap_or(false)
     }
 
-    pub async fn is_done(&self, prompt_id: &str) -> bool {
+    pub async fn check_history(&self, prompt_id: &str) -> HistoryStatus {
         let url = format!(
             "{}/history/{}",
             self.base_url,
@@ -298,17 +305,36 @@ impl ComfyClient {
             .send()
             .await
         else {
-            return false;
+            return HistoryStatus::Pending;
         };
         if !resp.status().is_success() {
-            return false;
+            return HistoryStatus::Pending;
         }
         let Ok(doc) = resp.json::<Value>().await else {
-            return false;
+            return HistoryStatus::Pending;
         };
-        doc.as_object()
-            .map(|m| m.contains_key(prompt_id))
-            .unwrap_or(false)
+        let Some(entry) = doc.get(prompt_id) else {
+            return HistoryStatus::Pending;
+        };
+
+        if let Some(status) = entry.get("status").and_then(|v| v.as_object()) {
+            let status_str = status
+                .get("status_str")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let completed = status.get("completed").and_then(|v| v.as_bool());
+            if status_str.eq_ignore_ascii_case("error") || completed == Some(false) {
+                let reason = extract_history_error(status).unwrap_or_else(|| {
+                    if status_str.eq_ignore_ascii_case("error") {
+                        "ComfyUI 执行出错".into()
+                    } else {
+                        "执行未完成或已被中断".into()
+                    }
+                });
+                return HistoryStatus::Failed(reason);
+            }
+        }
+        HistoryStatus::Completed
     }
 
     pub async fn get_queue(&self) -> ComfyQueueStatus {
@@ -353,8 +379,56 @@ impl ComfyClient {
     }
 }
 
+fn extract_history_error(status: &serde_json::Map<String, Value>) -> Option<String> {
+    let msgs = status.get("messages")?.as_array()?;
+    for item in msgs {
+        let Some(pair) = item.as_array() else { continue };
+        let kind = pair.first().and_then(|v| v.as_str()).unwrap_or("");
+        if kind == "execution_error" {
+            if let Some(obj) = pair.get(1).and_then(|v| v.as_object()) {
+                let node_type = obj.get("node_type").and_then(|v| v.as_str()).unwrap_or("节点");
+                let err = obj
+                    .get("exception_message")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("执行出错")
+                    .trim();
+                return Some(format!("{node_type}: {err}"));
+            }
+        } else if kind == "execution_interrupted" {
+            return Some("已被中断".into());
+        }
+    }
+    None
+}
+
 fn describe_rejection(body: &str, status_code: u16) -> String {
     if let Ok(doc) = serde_json::from_str::<Value>(body) {
+        let mut node_details = Vec::new();
+        if let Some(node_errs) = doc.get("node_errors").and_then(|v| v.as_object()) {
+            for (_node_id, info) in node_errs.iter().take(3) {
+                let cls = info
+                    .get("class_type")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("节点");
+                if let Some(errs) = info.get("errors").and_then(|v| v.as_array()) {
+                    for e in errs.iter().take(2) {
+                        let m = e.get("message").and_then(|v| v.as_str()).unwrap_or("");
+                        let d = e.get("details").and_then(|v| v.as_str()).unwrap_or("");
+                        if !d.is_empty() {
+                            node_details.push(format!("{cls}: {m} ({d})"));
+                        } else if !m.is_empty() {
+                            node_details.push(format!("{cls}: {m}"));
+                        }
+                    }
+                }
+            }
+        }
+        let node_suffix = if node_details.is_empty() {
+            String::new()
+        } else {
+            format!(" — {}", node_details.join("; "))
+        };
+
         if let Some(error) = doc.get("error") {
             if let Some(obj) = error.as_object() {
                 if let Some(msg) = obj.get("message").and_then(|v| v.as_str()) {
@@ -364,11 +438,14 @@ fn describe_rejection(body: &str, status_code: u16) -> String {
                         .filter(|s| !s.is_empty())
                         .map(|d| format!("（{d}）"))
                         .unwrap_or_default();
-                    return format!("ComfyUI 拒绝了请求：{msg}{details}");
+                    return format!("ComfyUI 拒绝了请求：{msg}{details}{node_suffix}");
                 }
             } else if let Some(msg) = error.as_str() {
-                return format!("ComfyUI 拒绝了请求：{msg}");
+                return format!("ComfyUI 拒绝了请求：{msg}{node_suffix}");
             }
+        }
+        if !node_suffix.is_empty() {
+            return format!("ComfyUI 校验失败{node_suffix}");
         }
     }
     format!("ComfyUI 返回 HTTP {status_code}：{}", truncate(body, 400))
