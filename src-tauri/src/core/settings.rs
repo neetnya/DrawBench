@@ -4,28 +4,40 @@ use serde::de::DeserializeOwned;
 use serde::Serialize;
 use serde_json::{Map, Value};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
 use uuid::Uuid;
+
+struct SettingsInner {
+    sections: Map<String, Value>,
+    load_error: Option<String>,
+}
 
 /// 统一的 settings.json（位于 data\ 下）。各模块各占一个段，互不覆盖。
 /// 写盘采用临时文件原子替换，避免中途崩溃损坏原有配置。
 pub struct SettingsStore {
     path: PathBuf,
-    sections: Mutex<Map<String, Value>>,
+    inner: Mutex<SettingsInner>,
 }
 
 impl SettingsStore {
     pub fn open(path: PathBuf) -> Self {
-        let sections = load_sections(&path);
+        let inner = load_sections(&path);
         Self {
             path,
-            sections: Mutex::new(sections),
+            inner: Mutex::new(inner),
         }
     }
 
     pub fn get<T: DeserializeOwned>(&self, section: &str) -> Option<T> {
-        let guard = self.sections.lock();
-        let value = find_section_ci(&guard, section)?;
+        let mut guard = self.inner.lock();
+        if guard.load_error.is_some() {
+            let reloaded = load_sections(&self.path);
+            if reloaded.load_error.is_none() {
+                *guard = reloaded;
+            }
+        }
+        let value = find_section_ci(&guard.sections, section)?;
         match serde_json::from_value(value.clone()) {
             Ok(parsed) => Some(parsed),
             Err(e) => {
@@ -39,19 +51,31 @@ impl SettingsStore {
         let json_val = serde_json::to_value(value)
             .map_err(|e| format!("序列化配置段 [{section}] 失败：{e}"))?;
 
-        let mut guard = self.sections.lock();
+        let mut guard = self.inner.lock();
+        if let Some(ref prev_err) = guard.load_error {
+            // 尝试重读原有配置，避免临时文件占用后用单段配置覆盖整个 settings.json
+            let reloaded = load_sections(&self.path);
+            if let Some(err) = reloaded.load_error {
+                return Err(format!(
+                    "无法读取原有配置文件，已中止保存以免覆盖其它模块配置（{prev_err} / {err}）"
+                ));
+            }
+            *guard = reloaded;
+        }
+
         // 大小写不敏感替换已有键，避免同一段出现重复大小写变体
         let existing_key = guard
+            .sections
             .keys()
             .find(|k| k.eq_ignore_ascii_case(section))
             .cloned();
         if let Some(key) = existing_key {
-            guard.insert(key, json_val);
+            guard.sections.insert(key, json_val);
         } else {
-            guard.insert(section.to_string(), json_val);
+            guard.sections.insert(section.to_string(), json_val);
         }
 
-        save_sections(&self.path, &guard)
+        save_sections(&self.path, &guard.sections)
     }
 }
 
@@ -64,22 +88,67 @@ fn find_section_ci<'a>(map: &'a Map<String, Value>, section: &str) -> Option<&'a
         .map(|(_, v)| v)
 }
 
-fn load_sections(path: &PathBuf) -> Map<String, Value> {
-    let Ok(content) = fs::read_to_string(path) else {
-        return Map::new();
-    };
-    let content = content.trim_start_matches('\u{feff}');
-    match serde_json::from_str::<Value>(content) {
-        Ok(Value::Object(map)) => map,
-        Ok(_) => Map::new(),
+fn load_sections(path: &Path) -> SettingsInner {
+    if !path.exists() {
+        return SettingsInner {
+            sections: Map::new(),
+            load_error: None,
+        };
+    }
+
+    let content = match fs::read_to_string(path) {
+        Ok(c) => c,
         Err(e) => {
-            logging::error(&format!("读取配置文件失败（{}）：{e}", path.display()));
-            Map::new()
+            let msg = format!("读取配置文件失败（{}）：{e}", path.display());
+            logging::error(&msg);
+            return SettingsInner {
+                sections: Map::new(),
+                load_error: Some(msg),
+            };
+        }
+    };
+
+    let content = content.trim_start_matches('\u{feff}');
+    if content.trim().is_empty() {
+        return SettingsInner {
+            sections: Map::new(),
+            load_error: None,
+        };
+    }
+
+    match serde_json::from_str::<Value>(content) {
+        Ok(Value::Object(map)) => SettingsInner {
+            sections: map,
+            load_error: None,
+        },
+        Ok(_) => {
+            backup_corrupt_file(path);
+            SettingsInner {
+                sections: Map::new(),
+                load_error: None,
+            }
+        }
+        Err(e) => {
+            logging::error(&format!("配置文件 JSON 格式损坏（{}）：{e}，已备份原文件", path.display()));
+            backup_corrupt_file(path);
+            SettingsInner {
+                sections: Map::new(),
+                load_error: None,
+            }
         }
     }
 }
 
-fn save_sections(path: &PathBuf, sections: &Map<String, Value>) -> Result<(), String> {
+fn backup_corrupt_file(path: &Path) {
+    let ts = chrono::Local::now().format("%Y%m%d_%H%M%S");
+    let bak = path.with_file_name(format!(
+        "{}.corrupt.{ts}.bak",
+        path.file_name().and_then(|s| s.to_str()).unwrap_or("settings.json")
+    ));
+    let _ = fs::copy(path, bak);
+}
+
+fn save_sections(path: &Path, sections: &Map<String, Value>) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)
             .map_err(|e| format!("创建配置目录失败（{}）：{e}", parent.display()))?;
@@ -98,14 +167,23 @@ fn save_sections(path: &PathBuf, sections: &Map<String, Value>) -> Result<(), St
     fs::write(&tmp_path, bytes)
         .map_err(|e| format!("写入临时配置文件失败（{}）：{e}", tmp_path.display()))?;
 
-    if let Err(e) = fs::rename(&tmp_path, path) {
-        // Windows 上目标存在时 rename 偶尔失败，回退先删后移（或直接覆盖）
-        let _ = fs::remove_file(path);
-        if let Err(e2) = fs::rename(&tmp_path, path) {
-            let _ = fs::remove_file(&tmp_path);
-            return Err(format!("替换配置文件失败：{e} / {e2}"));
+    let mut last_err = None;
+    for attempt in 0..4 {
+        match fs::rename(&tmp_path, path) {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                last_err = Some(e);
+                if attempt < 3 {
+                    std::thread::sleep(Duration::from_millis(35 * (attempt as u64 + 1)));
+                }
+            }
         }
     }
 
-    Ok(())
+    let _ = fs::remove_file(&tmp_path);
+    Err(format!(
+        "替换配置文件失败（{}）：{}",
+        path.display(),
+        last_err.map(|e| e.to_string()).unwrap_or_default()
+    ))
 }

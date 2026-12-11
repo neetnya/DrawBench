@@ -199,8 +199,11 @@ fn read_webp(file: &mut File, file_len: u64) -> BTreeMap<String, String> {
             }
         }
 
-        let next = data_start + size as u64 + (size as u64 % 2);
-        if next <= data_start || next > file_len || file.seek(SeekFrom::Start(next)).is_err() {
+        let pad = (size as u64) & 1;
+        let Some(next) = data_start.checked_add(size as u64).and_then(|v| v.checked_add(pad)) else {
+            break;
+        };
+        if next < data_start || next > file_len || file.seek(SeekFrom::Start(next)).is_err() {
             break;
         }
     }

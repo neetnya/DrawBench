@@ -56,14 +56,27 @@ fn resolve_app_dir() -> PathBuf {
 
 /// 在系统文件管理器中打开目录（不存在则先创建）。
 pub fn open_dir_in_explorer(dir: &Path) -> Result<(), String> {
+    let raw = dir.to_string_lossy();
+    if raw.trim().is_empty() {
+        return Err("目录路径为空。".into());
+    }
+
     if let Err(e) = std::fs::create_dir_all(dir) {
         return Err(format!("创建目录失败（{}）：{}", dir.display(), e));
     }
 
     #[cfg(target_os = "windows")]
     {
+        let normalized = raw.replace('/', "\\");
+        let clean = if let Some(unc) = normalized.strip_prefix(r"\\?\UNC\") {
+            format!(r"\\{unc}")
+        } else if let Some(verbatim) = normalized.strip_prefix(r"\\?\") {
+            verbatim.to_string()
+        } else {
+            normalized
+        };
         std::process::Command::new("explorer")
-            .arg(dir)
+            .arg(clean)
             .spawn()
             .map_err(|e| format!("打开资源管理器失败：{e}"))?;
     }

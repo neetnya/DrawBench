@@ -33,6 +33,34 @@ use std::sync::Arc;
 use tauri::{AppHandle, Emitter, State};
 use tokio_util::sync::CancellationToken;
 
+struct SlotGuard<'a, T> {
+    slot: &'a Mutex<Option<T>>,
+}
+
+impl<'a, T> SlotGuard<'a, T> {
+    fn try_acquire(slot: &'a Mutex<Option<T>>, value: T) -> Option<Self> {
+        let mut g = slot.lock();
+        if g.is_some() {
+            return None;
+        }
+        *g = Some(value);
+        Some(Self { slot })
+    }
+}
+
+impl<T> Drop for SlotGuard<'_, T> {
+    fn drop(&mut self) {
+        *self.slot.lock() = None;
+    }
+}
+
+fn same_canonical_path(a: &Path, b: &Path) -> bool {
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(ca), Ok(cb)) => ca == cb,
+        _ => a.to_string_lossy().eq_ignore_ascii_case(&b.to_string_lossy()),
+    }
+}
+
 pub struct AppState {
     pub paths: AppPaths,
     pub settings: SettingsStore,
@@ -151,12 +179,9 @@ pub async fn batch_start(
     state: State<'_, AppState>,
     request: BatchRunRequest,
 ) -> Result<BatchRunSummary, String> {
-    {
-        let g = state.batch_cancel.lock();
-        if g.is_some() {
-            return Err("已有批量任务正在运行中。".into());
-        }
-    }
+    let cancel = CancellationToken::new();
+    let _guard = SlotGuard::try_acquire(&state.batch_cancel, cancel.clone())
+        .ok_or_else(|| "已有批量任务正在运行中。".to_string())?;
 
     let mut settings = state
         .settings
@@ -164,12 +189,9 @@ pub async fn batch_start(
         .unwrap_or_default();
     settings.normalize();
 
-    let cancel = CancellationToken::new();
-    *state.batch_cancel.lock() = Some(cancel.clone());
-
     let app_log = app.clone();
     let app_prog = app.clone();
-    let res = run_batch(
+    run_batch(
         request,
         settings,
         cancel,
@@ -180,10 +202,7 @@ pub async fn batch_start(
             let _ = app_prog.emit("batch:progress", snap);
         }),
     )
-    .await;
-
-    *state.batch_cancel.lock() = None;
-    res
+    .await
 }
 
 #[tauri::command]
@@ -282,27 +301,42 @@ pub fn tagger_guess_model_sources(state: State<'_, AppState>) -> Vec<String> {
 }
 
 #[tauri::command]
-pub fn tagger_import_models_from(
+pub async fn tagger_import_models_from(
     state: State<'_, AppState>,
     source_dir: String,
 ) -> Result<usize, String> {
-    let found = scan_models(Path::new(&source_dir));
-    if found.is_empty() {
-        return Err("所选目录中没有成对的 .onnx + .csv 模型文件。".into());
-    }
-    std::fs::create_dir_all(&state.paths.models_dir)
-        .map_err(|e| format!("创建 models 目录失败：{e}"))?;
-    let mut copied = 0usize;
-    for m in found {
-        let onnx_dst = state.paths.models_dir.join(format!("{}.onnx", m.name));
-        let csv_dst = state.paths.models_dir.join(format!("{}.csv", m.name));
-        std::fs::copy(&m.onnx_path, &onnx_dst)
-            .map_err(|e| format!("复制模型失败（{}）：{e}", m.name))?;
-        std::fs::copy(&m.csv_path, &csv_dst)
-            .map_err(|e| format!("复制词表失败（{}）：{e}", m.name))?;
-        copied += 1;
-    }
-    Ok(copied)
+    let models_dir = state.paths.models_dir.clone();
+    let src_dir = PathBuf::from(source_dir);
+    tokio::task::spawn_blocking(move || {
+        std::fs::create_dir_all(&models_dir)
+            .map_err(|e| format!("创建 models 目录失败：{e}"))?;
+        if same_canonical_path(&src_dir, &models_dir) {
+            return Err("所选目录就是当前 models 目录，无需重复导入。".into());
+        }
+        let found = scan_models(&src_dir);
+        if found.is_empty() {
+            return Err("所选目录中没有成对的 .onnx + .csv 模型文件。".into());
+        }
+        let mut copied = 0usize;
+        for m in found {
+            let onnx_src = PathBuf::from(&m.onnx_path);
+            let csv_src = PathBuf::from(&m.csv_path);
+            let onnx_dst = models_dir.join(format!("{}.onnx", m.name));
+            let csv_dst = models_dir.join(format!("{}.csv", m.name));
+            if same_canonical_path(&onnx_src, &onnx_dst) || same_canonical_path(&csv_src, &csv_dst)
+            {
+                continue;
+            }
+            std::fs::copy(&onnx_src, &onnx_dst)
+                .map_err(|e| format!("复制模型失败（{}）：{e}", m.name))?;
+            std::fs::copy(&csv_src, &csv_dst)
+                .map_err(|e| format!("复制词表失败（{}）：{e}", m.name))?;
+            copied += 1;
+        }
+        Ok(copied)
+    })
+    .await
+    .map_err(|e| format!("导入模型线程异常：{e}"))?
 }
 
 #[tauri::command]
@@ -373,22 +407,18 @@ pub async fn tagger_start(
     if files.is_empty() {
         return Err("请先添加要反推的图片。".into());
     }
-    {
-        if state.tagger_cancel.lock().is_some() {
-            return Err("反推任务正在运行中。".into());
-        }
-    }
+
+    let cancel = Arc::new(AtomicBool::new(false));
+    let pause = Arc::new(PauseFlag::new());
+    let _cancel_guard = SlotGuard::try_acquire(&state.tagger_cancel, cancel.clone())
+        .ok_or_else(|| "反推任务正在运行中。".to_string())?;
+    let _pause_guard = SlotGuard::try_acquire(&state.tagger_pause, pause.clone());
 
     let models = scan_models(&state.paths.models_dir);
     let model = models
         .into_iter()
         .find(|m| m.name.eq_ignore_ascii_case(&model_name))
         .ok_or_else(|| format!("找不到模型：{model_name}"))?;
-
-    let cancel = Arc::new(AtomicBool::new(false));
-    let pause = Arc::new(PauseFlag::new());
-    *state.tagger_cancel.lock() = Some(cancel.clone());
-    *state.tagger_pause.lock() = Some(pause.clone());
 
     let writer = state.tagger_writer.clone();
     let paths_buf: Vec<PathBuf> = files.into_iter().map(PathBuf::from).collect();
@@ -413,9 +443,6 @@ pub async fn tagger_start(
     })
     .await
     .map_err(|e| format!("反推线程异常：{e}"))?;
-
-    *state.tagger_cancel.lock() = None;
-    *state.tagger_pause.lock() = None;
 
     let out = result?;
     Ok(TaggerRunResponse {
@@ -482,18 +509,13 @@ pub async fn collage_run(
     state: State<'_, AppState>,
     request: CollageRunRequest,
 ) -> Result<CollageSummary, String> {
-    {
-        if state.collage_cancel.lock().is_some() {
-            return Err("拼图任务正在运行中。".into());
-        }
-    }
-
     let cancel = Arc::new(AtomicBool::new(false));
-    *state.collage_cancel.lock() = Some(cancel.clone());
+    let _guard = SlotGuard::try_acquire(&state.collage_cancel, cancel.clone())
+        .ok_or_else(|| "拼图任务正在运行中。".to_string())?;
 
     let app_log = app.clone();
     let app_prog = app.clone();
-    let res = tokio::task::spawn_blocking(move || {
+    tokio::task::spawn_blocking(move || {
         run_collage_blocking(
             &request,
             cancel,
@@ -506,10 +528,7 @@ pub async fn collage_run(
         )
     })
     .await
-    .map_err(|e| format!("拼图线程异常：{e}"))?;
-
-    *state.collage_cancel.lock() = None;
-    res
+    .map_err(|e| format!("拼图线程异常：{e}"))?
 }
 
 #[tauri::command]

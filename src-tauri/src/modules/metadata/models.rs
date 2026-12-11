@@ -31,6 +31,8 @@ pub struct ImageTagInfo {
     pub file_path: String,
     pub file_name: String,
     pub file_size: u64,
+    #[serde(default)]
+    pub is_directory: bool,
     pub pixel_width: Option<u32>,
     pub pixel_height: Option<u32>,
     pub parameters: GenerationParameters,

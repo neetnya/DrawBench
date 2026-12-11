@@ -14,6 +14,18 @@ pub fn inspect_image(path: &Path) -> ImageTagInfo {
         .unwrap_or("")
         .to_string();
     let file_path = path.to_string_lossy().to_string();
+    if path.is_dir() {
+        return ImageTagInfo {
+            file_path,
+            file_name,
+            file_size: 0,
+            is_directory: true,
+            pixel_width: None,
+            pixel_height: None,
+            parameters: models::GenerationParameters::default(),
+            error: Some("目标为文件夹".into()),
+        };
+    }
     let file_size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
 
     let (pixel_width, pixel_height) = image::ImageReader::open(path)
@@ -36,6 +48,7 @@ pub fn inspect_image(path: &Path) -> ImageTagInfo {
                 file_path,
                 file_name,
                 file_size,
+                is_directory: false,
                 pixel_width,
                 pixel_height,
                 parameters: params,
@@ -46,6 +59,7 @@ pub fn inspect_image(path: &Path) -> ImageTagInfo {
             file_path,
             file_name,
             file_size,
+            is_directory: false,
             pixel_width,
             pixel_height,
             parameters: models::GenerationParameters {

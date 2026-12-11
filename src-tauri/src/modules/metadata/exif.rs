@@ -251,7 +251,24 @@ fn read_user_comment(data: &[u8], little_endian: bool) -> String {
         } else if payload.len() >= 2 && payload[0] == 0xFE && payload[1] == 0xFF {
             (false, &payload[2..])
         } else {
-            (little_endian, payload)
+            // A1111/piexif 常写入无 BOM 的 UTF-16BE，即使 TIFF 头是小端也按高低字节零值分布推断字节序
+            let mut even_zeros = 0usize;
+            let mut odd_zeros = 0usize;
+            for c in payload.chunks_exact(2).take(128) {
+                if c[0] == 0 && c[1] != 0 {
+                    even_zeros += 1;
+                } else if c[1] == 0 && c[0] != 0 {
+                    odd_zeros += 1;
+                }
+            }
+            let inferred_le = if even_zeros > odd_zeros {
+                false
+            } else if odd_zeros > even_zeros {
+                true
+            } else {
+                little_endian
+            };
+            (inferred_le, payload)
         };
         let units: Vec<u16> = slice
             .chunks_exact(2)

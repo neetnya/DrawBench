@@ -68,7 +68,9 @@ pub fn parse_parameters(chunks: &BTreeMap<String, String>) -> GenerationParamete
             return finish(p);
         }
 
-        if trimmed.len() > 11 && trimmed[..11].eq_ignore_ascii_case("parameters:") {
+        if trimmed.as_bytes().len() > 11
+            && trimmed.as_bytes()[..11].eq_ignore_ascii_case(b"parameters:")
+        {
             if try_parse_webui(&trimmed[11..], &mut p) {
                 return finish(p);
             }
@@ -247,7 +249,7 @@ fn try_parse_webui(raw: &str, p: &mut GenerationParameters) -> bool {
     true
 }
 
-/// 拆分 `Key1: Val1, Key2: Val2`，支持值内含逗号（用前瞻式手工扫描避免 Rust regex 不支持 lookahead）。
+/// 拆分 `Key1: Val1, Key2: Val2`，支持值内含逗号和双引号包裹的值。
 fn split_webui_params(line: &str) -> Vec<&str> {
     static KEY_START_RE: OnceLock<Regex> = OnceLock::new();
     let key_re =
@@ -256,9 +258,12 @@ fn split_webui_params(line: &str) -> Vec<&str> {
     let mut segments = Vec::new();
     let mut start = 0;
     let bytes = line.as_bytes();
+    let mut in_quotes = false;
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i] == b',' {
+        if bytes[i] == b'"' && (i == 0 || bytes[i - 1] != b'\\') {
+            in_quotes = !in_quotes;
+        } else if bytes[i] == b',' && !in_quotes {
             let mut j = i + 1;
             while j < bytes.len() && bytes[j].is_ascii_whitespace() {
                 j += 1;
