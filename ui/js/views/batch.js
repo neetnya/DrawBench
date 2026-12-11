@@ -1,0 +1,647 @@
+import {
+  closeModal,
+  escapeHtml,
+  invoke,
+  listen,
+  openDialog,
+  showModal,
+  toast,
+} from '../api.js';
+import { Bridge } from '../state.js';
+import { openWorkflowConfigModal } from './workflow_modal.js';
+
+function todaySuffix() {
+  const d = new Date();
+  const yy = String(d.getFullYear()).slice(-2);
+  const mm = String(d.getMonth() + 1).padStart(2, '0');
+  const dd = String(d.getDate()).padStart(2, '0');
+  return `${yy}${mm}${dd}`;
+}
+
+export function mountBatchView(root) {
+  let settings = null;
+  let catalog = null;
+  let running = false;
+  let imgMode = false;
+  let imgQueue = []; // { path, name, summary }
+  let selectedImgIdx = -1;
+  let queuedLoras = [];
+
+  root.innerHTML = `
+    <!-- 主体：左（ComfyUI+工作流+LoRA队列）| 中（文/图生图+正向队列）| 右（负向+选项+日志） -->
+    <div style="display:grid; grid-template-columns: 285px minmax(300px, 1fr) 315px; gap: 10px; flex: 1; min-height: 0;">
+      <!-- 左栏 -->
+      <div class="col">
+        <div class="card">
+          <div class="card-head">
+            <span class="card-title">ComfyUI</span>
+            <span id="batch-conn-badge" class="badge">未检测</span>
+          </div>
+          <div class="card-body col" style="padding: 9px 11px; gap: 6px;">
+            <div class="row">
+              <input id="batch-url" class="grow" type="text" placeholder="http://127.0.0.1:8188" />
+              <button id="batch-probe" class="btn btn-sm">检测</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="card grow">
+          <div class="card-head">
+            <span class="card-title">工作流列表</span>
+            <button id="batch-manage-wf" class="btn btn-sm btn-soft">配置工作流</button>
+          </div>
+          <div class="row" style="padding: 6px 10px; border-bottom: 1px solid var(--line-soft);">
+            <button id="batch-wf-all" class="btn btn-sm">全选</button>
+            <button id="batch-wf-none" class="btn btn-sm">全不选</button>
+            <span class="grow"></span>
+            <button id="batch-manage-lora" class="btn btn-sm">LoRA 库</button>
+          </div>
+          <div id="batch-wf-list" class="card-body" style="padding: 4px 6px;"></div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <span class="card-title">LoRA 队列</span>
+            <div class="row">
+              <button id="batch-lora-queue-pick" class="btn btn-sm">选择 LoRA…</button>
+              <button id="batch-lora-queue-clear" class="btn btn-sm" style="display:none">清空</button>
+            </div>
+          </div>
+          <div id="batch-lora-queue-info" class="card-body sub-text" style="padding: 7px 11px;">
+            未启用（按工作流自身挂载运行）
+          </div>
+        </div>
+      </div>
+
+      <!-- 中栏 -->
+      <div class="col">
+        <div class="row" style="padding: 2px 2px 0 2px; gap: 14px;">
+          <label class="radio-label"><input type="radio" name="batch-mode" value="t2i" checked />文生图</label>
+          <label class="radio-label"><input type="radio" name="batch-mode" value="i2i" />图生图</label>
+          <span class="grow"></span>
+          <span id="batch-plan-text" class="sub-text"></span>
+        </div>
+
+        <!-- 图生图原图队列（仅图生图模式显示） -->
+        <div id="batch-i2i-panel" class="card" style="display:none;">
+          <div class="card-head">
+            <span class="card-title">原图队列</span>
+            <div class="row">
+              <button id="batch-i2i-add" class="btn btn-sm">添加图片</button>
+              <button id="batch-i2i-dir" class="btn btn-sm">添加文件夹</button>
+              <button id="batch-i2i-rm" class="btn btn-sm">移除选中</button>
+            </div>
+          </div>
+          <div class="card-body col" style="padding: 8px 10px; gap: 6px;">
+            <div class="row-wrap">
+              <span class="field-label">像素预算</span>
+              <input id="batch-i2i-pixels" type="number" step="65536" style="width: 96px;" />
+              <span class="field-label">最长边</span>
+              <input id="batch-i2i-edge" type="number" step="64" style="width: 72px;" />
+              <span class="field-label">重绘强度</span>
+              <input id="batch-i2i-denoise" type="number" step="0.05" min="0" max="1" style="width: 66px;" />
+            </div>
+            <div id="batch-i2i-list" class="list-box" style="min-height: 52px; max-height: 140px;"></div>
+          </div>
+        </div>
+
+        <!-- 正向提示词队列 -->
+        <div class="card grow">
+          <div class="card-head">
+            <div class="row">
+              <span class="card-title">正向提示词队列</span>
+              <span id="batch-prompt-count" class="badge badge-accent">0 条</span>
+            </div>
+            <button id="batch-clear-pos" class="btn btn-sm">清空</button>
+          </div>
+          <div class="card-body col" style="padding: 8px;">
+            <textarea id="batch-pos" class="grow mono" placeholder="每行一组提示词，会依次写入正向提示词模板（支持 Positive Prompt 占位符，并自动拼接已启用的 LoRA 触发词）。"></textarea>
+          </div>
+        </div>
+      </div>
+
+      <!-- 右栏 -->
+      <div class="col">
+        <div class="card">
+          <div class="card-head">
+            <span class="card-title">负面提示词</span>
+            <button id="batch-clear-neg" class="btn btn-sm">清空</button>
+          </div>
+          <div class="card-body" style="padding: 8px;">
+            <textarea id="batch-neg" class="mono" rows="4" style="resize:none;" placeholder="留空则沿用工作流默认负面词"></textarea>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <span class="card-title">生成选项</span>
+          </div>
+          <div class="card-body col" style="padding: 10px 12px; gap: 7px;">
+            <div class="form-grid" style="--label-w: 82px;">
+              <span class="field-label">每组生成数量</span>
+              <input id="batch-count" type="number" min="1" max="500" value="1" />
+              <span class="field-label">日期后缀</span>
+              <input id="batch-date" type="text" placeholder="yyMMdd" />
+              <span class="field-label">种子</span>
+              <input id="batch-seed" type="text" value="-1" title="-1 表示随机；填具体整数则全部使用该种子" />
+            </div>
+            <label class="check-label"><input id="batch-lock-seed" type="checkbox" checked />🔒 锁定 seed（同条提示词跨工作流同种子）</label>
+            <label class="check-label"><input id="batch-global-lock" type="checkbox" />🌐 全局锁定 seed（同轮内所有图同种子）</label>
+          </div>
+        </div>
+
+        <div class="card grow">
+          <div class="card-head">
+            <span class="card-title">运行日志</span>
+            <button id="batch-clear-log" class="btn btn-sm">清空</button>
+          </div>
+          <div id="batch-log" class="log-box grow" style="border:none; border-radius: 0 0 10px 10px;"></div>
+        </div>
+      </div>
+    </div>
+
+    <!-- 底栏：主操作 + 实时进度 -->
+    <div class="bottom-bar">
+      <button id="batch-run" class="btn btn-primary" style="min-width: 140px; padding: 7px 22px;">开始批量排队</button>
+      <button id="batch-stop" class="btn btn-danger" style="display:none; padding: 7px 16px;">中止</button>
+      <div class="col grow" style="gap: 5px; justify-content: center;">
+        <span id="batch-status" class="sub-text" style="line-height: 1.25;">就绪</span>
+        <div class="progress-track"><div id="batch-prog-bar" class="progress-fill"></div></div>
+      </div>
+    </div>
+  `;
+
+  const $ = (sel) => root.querySelector(sel);
+  $('#batch-date').value = todaySuffix();
+
+  function appendLog(line) {
+    const box = $('#batch-log');
+    box.textContent += (box.textContent ? '\n' : '') + line;
+    box.scrollTop = box.scrollHeight;
+  }
+
+  function getEnabledWorkflowIds() {
+    if (!settings) return [];
+    if (!settings.hasSavedSelection) return settings.workflows.map((w) => w.id);
+    return settings.enabledWorkflows || [];
+  }
+
+  function getSelectedWorkflows() {
+    const enabled = new Set(getEnabledWorkflowIds().map((s) => s.toLowerCase()));
+    return (settings?.workflows || []).filter((w) => enabled.has(w.id.toLowerCase()));
+  }
+
+  function updatePlan() {
+    const prompts = ($('#batch-pos').value || '')
+      .split(/\r?\n/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    $('#batch-prompt-count').textContent = `${prompts.length} 条`;
+
+    const wfs = getSelectedWorkflows();
+    const count = Math.max(1, parseInt($('#batch-count').value || '1', 10) || 1);
+    const loraMult = Math.max(1, queuedLoras.length);
+    const imgMult = imgMode ? imgQueue.length : 1;
+    const total = wfs.length * prompts.length * count * loraMult * imgMult;
+    $('#batch-plan-text').textContent = `预计提交 ${total} 张`;
+
+    const archs = new Set(
+      wfs.map((w) => `${w.loaderMode}|${w.loaderMode === 'UnetSplit' ? (w.clipType || '').toLowerCase() : ''}`)
+    );
+    const canLoraQueue = archs.size === 1;
+    $('#batch-lora-queue-pick').disabled = !canLoraQueue;
+    $('#batch-lora-queue-clear').style.display = queuedLoras.length ? '' : 'none';
+    $('#batch-lora-queue-pick').textContent = queuedLoras.length
+      ? `选择 LoRA（${queuedLoras.length}）`
+      : '选择 LoRA…';
+    $('#batch-lora-queue-info').textContent = queuedLoras.length
+      ? queuedLoras.join(' · ')
+      : canLoraQueue
+      ? '未启用（按工作流自身挂载运行）'
+      : '仅勾选单一架构工作流时可用';
+  }
+
+  function renderWorkflowList() {
+    const host = $('#batch-wf-list');
+    const wfs = settings?.workflows || [];
+    if (!wfs.length) {
+      host.innerHTML = `<div class="preview-placeholder">暂无工作流，请点击「配置工作流」新建或导入。</div>`;
+      updatePlan();
+      return;
+    }
+
+    const enabledSet = new Set(getEnabledWorkflowIds().map((s) => s.toLowerCase()));
+    host.innerHTML = '';
+    for (const wf of wfs) {
+      const checked = enabledSet.has(wf.id.toLowerCase());
+      const modelLabel =
+        wf.loaderMode === 'Checkpoint'
+          ? wf.checkpointName || '(未选底模)'
+          : wf.unetName || '(未选 UNet)';
+      const activeLoras = (wf.loras || []).filter((l) => l.enabled && l.loraName);
+      const item = document.createElement('label');
+      item.className = 'list-item';
+      item.style.padding = '5px 8px';
+      item.title = `${modelLabel}\n${wf.width}×${wf.height} · Steps ${wf.steps} · CFG ${wf.cfg} · ${wf.samplerName}/${wf.scheduler}`;
+      item.innerHTML = `
+        <input type="checkbox" ${checked ? 'checked' : ''} style="accent-color: var(--accent);" />
+        <span class="grow" style="overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${escapeHtml(wf.name)}</span>
+        ${activeLoras.length ? `<span class="badge badge-accent">${activeLoras.length}L</span>` : ''}
+      `;
+      item.querySelector('input').onchange = async (e) => {
+        const cur = new Set(getEnabledWorkflowIds());
+        if (e.target.checked) cur.add(wf.id);
+        else cur.delete(wf.id);
+        settings.enabledWorkflows = Array.from(cur);
+        settings.hasSavedSelection = true;
+        queuedLoras = [];
+        await saveSettings();
+        updatePlan();
+      };
+      host.appendChild(item);
+    }
+    updatePlan();
+  }
+
+  function renderImgQueue() {
+    const host = $('#batch-i2i-list');
+    if (!imgQueue.length) {
+      host.innerHTML = `<div class="sub-text" style="padding: 10px; text-align:center;">可拖入参考图或点击上方按钮添加</div>`;
+      updatePlan();
+      return;
+    }
+    host.innerHTML = '';
+    imgQueue.forEach((it, idx) => {
+      const row = document.createElement('div');
+      row.className = `list-item ${idx === selectedImgIdx ? 'selected' : ''}`;
+      row.style.padding = '4px 8px';
+      row.title = it.path;
+      row.textContent = it.summary;
+      row.onclick = () => {
+        selectedImgIdx = idx;
+        renderImgQueue();
+      };
+      host.appendChild(row);
+    });
+    updatePlan();
+  }
+
+  async function addImgPaths(paths) {
+    const existing = new Set(imgQueue.map((x) => x.path.toLowerCase()));
+    for (const p of paths) {
+      if (existing.has(p.toLowerCase())) continue;
+      existing.add(p.toLowerCase());
+      const name = p.split(/[\\/]/).pop() || p;
+      let dim = '';
+      try {
+        const info = await invoke('batch_read_image_info', { path: p });
+        dim = ` (${info.width}×${info.height})`;
+      } catch {}
+      imgQueue.push({ path: p, name, summary: `${name}${dim}` });
+    }
+    if (imgQueue.length && selectedImgIdx < 0) selectedImgIdx = 0;
+    renderImgQueue();
+  }
+
+  async function saveSettings() {
+    if (!settings) return;
+    settings.comfyBaseUrl = $('#batch-url').value.trim() || 'http://127.0.0.1:8188';
+    const px = parseInt($('#batch-i2i-pixels').value, 10);
+    if (px > 0) settings.img2imgMaxPixels = px;
+    const edge = parseInt($('#batch-i2i-edge').value, 10);
+    if (edge > 0) settings.img2imgMaxLongEdge = edge;
+    const dn = parseFloat($('#batch-i2i-denoise').value);
+    if (!Number.isNaN(dn)) settings.img2imgDenoise = Math.min(1, Math.max(0, dn));
+    try {
+      settings = await invoke('batch_save_settings', { settings });
+    } catch (err) {
+      toast(`保存批量设置失败：${err}`, 'error');
+    }
+  }
+
+  async function loadSettings() {
+    settings = await invoke('batch_get_settings');
+    $('#batch-url').value = settings.comfyBaseUrl || 'http://127.0.0.1:8188';
+    $('#batch-i2i-pixels').value = settings.img2imgMaxPixels || 2359296;
+    $('#batch-i2i-edge').value = settings.img2imgMaxLongEdge || 2048;
+    $('#batch-i2i-denoise').value = settings.img2imgDenoise ?? 0.45;
+    renderWorkflowList();
+  }
+
+  async function probeComfy() {
+    const url = $('#batch-url').value.trim() || 'http://127.0.0.1:8188';
+    const badge = $('#batch-conn-badge');
+    badge.className = 'badge';
+    badge.textContent = '检测中…';
+    try {
+      const q = await invoke('batch_probe_comfy', { baseUrl: url });
+      if (q.reachable) {
+        badge.className = 'badge badge-ok';
+        badge.textContent = '在线';
+        badge.title = `运行中 ${q.running} / 排队中 ${q.pending}`;
+      } else {
+        badge.className = 'badge badge-danger';
+        badge.textContent = '离线';
+        badge.title = '';
+      }
+    } catch {
+      badge.className = 'badge badge-danger';
+      badge.textContent = '离线';
+      badge.title = '';
+    }
+  }
+
+  // ==================== 工作流与全局 LoRA 配置窗口（双页签） ====================
+  function openConfigWindow(initialTab = 'workflows') {
+    const baseUrl = $('#batch-url').value.trim() || 'http://127.0.0.1:8188';
+    openWorkflowConfigModal({
+      settings,
+      cachedCatalog: catalog,
+      baseUrl,
+      initialTab,
+      onCatalogUpdated: (nextCat) => {
+        catalog = nextCat;
+      },
+      onSaved: async ({ workflows, loraProfiles, loraCategories }) => {
+        settings.workflows = workflows;
+        settings.loraProfiles = loraProfiles;
+        settings.loraCategories = loraCategories;
+        await saveSettings();
+        renderWorkflowList();
+        toast('工作流与全局 LoRA 配置已保存', 'ok');
+      },
+    });
+  }
+
+  // ==================== LoRA 队列选择弹窗 ====================
+  async function openLoraQueueModal() {
+    const wfs = getSelectedWorkflows();
+    if (!wfs.length) return;
+    const mode = wfs[0].loaderMode;
+    const baseUrl = $('#batch-url').value.trim() || 'http://127.0.0.1:8188';
+    const localNames = (settings.loraProfiles || []).map((p) => p.loraName).filter(Boolean);
+    let serverNames = [];
+    try {
+      serverNames = await invoke('batch_fetch_loras', { baseUrl, mode });
+    } catch {}
+    const preferred = mode === 'Checkpoint' ? 'illustrious' : 'anima';
+    const excluded = mode === 'Checkpoint' ? 'anima' : 'illustrious';
+    const merged = Array.from(new Set([...localNames, ...serverNames]));
+    const filteredArch = merged.filter((n) => !n.toLowerCase().includes(excluded));
+    const prefMatches = filteredArch.filter((n) => n.toLowerCase().includes(preferred));
+    const allNames = (prefMatches.length ? prefMatches : filteredArch).sort((a, b) =>
+      a.localeCompare(b, undefined, { sensitivity: 'base' })
+    );
+    const selected = new Set(queuedLoras);
+    let activeCat = '';
+
+    const wrap = document.createElement('div');
+    wrap.className = 'col grow';
+    wrap.style.minHeight = '0';
+    wrap.innerHTML = `
+      <input id="lq-search" type="text" placeholder="搜索 LoRA 名称、别名或分类（空格分隔）…" />
+      <div id="lq-cats" class="picker-cats"></div>
+      <div id="lq-list" class="list-box grow scroll-stable"></div>
+    `;
+    const listEl = wrap.querySelector('#lq-list');
+    const searchEl = wrap.querySelector('#lq-search');
+    const catsEl = wrap.querySelector('#lq-cats');
+
+    const renderCats = () => {
+      catsEl.innerHTML = '';
+      const cats = ['', ...(settings.loraCategories || [])];
+      if (cats.length <= 1) return;
+      for (const c of cats) {
+        const pill = document.createElement('button');
+        pill.type = 'button';
+        pill.className = `cat-pill ${activeCat === c ? 'active' : ''}`;
+        pill.textContent = c || '全部';
+        pill.onclick = () => {
+          activeCat = c;
+          renderCats();
+          render();
+        };
+        catsEl.appendChild(pill);
+      }
+    };
+
+    const render = () => {
+      const tokens = searchEl.value.trim().toLowerCase().split(/\s+/).filter(Boolean);
+      listEl.innerHTML = '';
+      for (const name of allNames) {
+        const prof = (settings.loraProfiles || []).find(
+          (p) => p.loraName.toLowerCase() === name.toLowerCase()
+        );
+        const alias = prof?.alias || '';
+        const cat = prof?.category || '';
+        if (activeCat && cat.toLowerCase() !== activeCat.toLowerCase()) continue;
+        const hay = `${name} ${alias} ${cat}`.toLowerCase();
+        if (!tokens.every((t) => hay.includes(t))) continue;
+        const row = document.createElement('label');
+        row.className = 'list-item';
+        row.innerHTML = `
+          <input type="checkbox" ${selected.has(name) ? 'checked' : ''} style="accent-color:var(--accent);" />
+          <div class="col grow" style="gap:1px; min-width:0;">
+            <span style="font-weight:${alias ? '600' : '400'}; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${escapeHtml(alias || name)}</span>
+            ${alias ? `<span class="sub-text mono" style="font-size:11px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${escapeHtml(name)}</span>` : ''}
+          </div>
+          ${cat ? `<span class="badge">${escapeHtml(cat)}</span>` : ''}
+        `;
+        row.querySelector('input').onchange = (e) => {
+          if (e.target.checked) selected.add(name);
+          else selected.delete(name);
+        };
+        listEl.appendChild(row);
+      }
+    };
+    searchEl.oninput = render;
+    renderCats();
+    render();
+
+    const foot = document.createElement('div');
+    const okBtn = document.createElement('button');
+    okBtn.className = 'btn btn-primary';
+    okBtn.textContent = '确定';
+    okBtn.onclick = () => {
+      queuedLoras = Array.from(selected);
+      updatePlan();
+      closeModal();
+    };
+    foot.appendChild(okBtn);
+    showModal({
+      title: '选择 LoRA 队列（每个 LoRA 分别出图）',
+      bodyEl: wrap,
+      footerEl: foot,
+      width: '660px',
+      height: 'min(560px, 84vh)',
+      flexBody: true,
+    });
+  }
+
+  // ==================== 事件绑定 ====================
+  root.querySelectorAll('input[name="batch-mode"]').forEach((r) => {
+    r.onchange = () => {
+      imgMode = r.value === 'i2i' && r.checked;
+      $('#batch-i2i-panel').style.display = imgMode ? '' : 'none';
+      if (imgMode) renderImgQueue();
+      updatePlan();
+    };
+  });
+
+  $('#batch-url').onchange = () => saveSettings();
+  $('#batch-i2i-pixels').onchange = () => saveSettings();
+  $('#batch-i2i-edge').onchange = () => saveSettings();
+  $('#batch-i2i-denoise').onchange = () => saveSettings();
+  $('#batch-probe').onclick = probeComfy;
+  $('#batch-manage-wf').onclick = () => openConfigWindow('workflows');
+  $('#batch-manage-lora').onclick = () => openConfigWindow('loras');
+  $('#batch-lora-queue-pick').onclick = openLoraQueueModal;
+  $('#batch-lora-queue-clear').onclick = () => {
+    queuedLoras = [];
+    updatePlan();
+  };
+
+  $('#batch-i2i-add').onclick = async () => {
+    const picked = await openDialog({
+      multiple: true,
+      filters: [{ name: '图片', extensions: ['png', 'jpg', 'jpeg', 'webp', 'bmp'] }],
+    });
+    if (!picked) return;
+    await addImgPaths(Array.isArray(picked) ? picked : [picked]);
+  };
+  $('#batch-i2i-dir').onclick = async () => {
+    const dir = await openDialog({ directory: true, multiple: false });
+    if (!dir) return;
+    const files = await invoke('tagger_scan_images', { folder: dir, recursive: true });
+    await addImgPaths(files);
+  };
+  $('#batch-i2i-rm').onclick = () => {
+    if (selectedImgIdx < 0 || !imgQueue[selectedImgIdx]) return;
+    imgQueue.splice(selectedImgIdx, 1);
+    selectedImgIdx = Math.min(selectedImgIdx, imgQueue.length - 1);
+    renderImgQueue();
+  };
+
+  $('#batch-wf-all').onclick = async () => {
+    settings.enabledWorkflows = settings.workflows.map((w) => w.id);
+    settings.hasSavedSelection = true;
+    await saveSettings();
+    renderWorkflowList();
+  };
+  $('#batch-wf-none').onclick = async () => {
+    settings.enabledWorkflows = [];
+    settings.hasSavedSelection = true;
+    await saveSettings();
+    renderWorkflowList();
+  };
+
+  $('#batch-pos').oninput = updatePlan;
+  $('#batch-count').oninput = updatePlan;
+  $('#batch-clear-pos').onclick = () => {
+    $('#batch-pos').value = '';
+    updatePlan();
+  };
+  $('#batch-clear-neg').onclick = () => ($('#batch-neg').value = '');
+  $('#batch-clear-log').onclick = () => ($('#batch-log').textContent = '');
+
+  $('#batch-run').onclick = async () => {
+    if (running) return;
+    await saveSettings();
+    const prompts = ($('#batch-pos').value || '')
+      .split(/\r?\n/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const wfIds = getSelectedWorkflows().map((w) => w.id);
+    const seedStr = $('#batch-seed').value.trim();
+    const parsedSeed = seedStr === '' || seedStr === '-1' ? null : Number(seedStr);
+    if (parsedSeed !== null && !Number.isFinite(parsedSeed)) {
+      toast('种子必须是整数（或 -1 随机）', 'error');
+      return;
+    }
+    if (imgMode && !imgQueue.length) {
+      toast('图生图模式请先添加原图', 'error');
+      return;
+    }
+
+    running = true;
+    $('#batch-run').disabled = true;
+    $('#batch-stop').style.display = '';
+    $('#batch-log').textContent = '';
+    $('#batch-prog-bar').style.width = '0%';
+    $('#batch-status').textContent = '准备提交…';
+
+    try {
+      const summary = await invoke('batch_start', {
+        request: {
+          baseUrl: $('#batch-url').value.trim() || 'http://127.0.0.1:8188',
+          workflowIds: wfIds,
+          prompts,
+          negativePrompt: $('#batch-neg').value || '',
+          countPerPrompt: Math.max(1, parseInt($('#batch-count').value || '1', 10) || 1),
+          dateSuffix: $('#batch-date').value.trim(),
+          fixedSeed: parsedSeed !== null ? Math.trunc(parsedSeed) : null,
+          lockSeed: $('#batch-lock-seed').checked,
+          globalLockSeed: $('#batch-global-lock').checked,
+          img2imgPaths: imgMode ? imgQueue.map((x) => x.path) : [],
+          img2imgMaxPixels: settings.img2imgMaxPixels,
+          img2imgMaxLongEdge: settings.img2imgMaxLongEdge,
+          img2imgDenoise: settings.img2imgDenoise,
+          queuedLoras,
+        },
+      });
+      $('#batch-status').textContent = summary.message;
+      toast(summary.message, summary.failed > 0 ? 'error' : 'ok');
+    } catch (err) {
+      appendLog(`[ERROR] ${err}`);
+      $('#batch-status').textContent = String(err);
+      toast(String(err), 'error');
+    } finally {
+      running = false;
+      $('#batch-run').disabled = false;
+      $('#batch-stop').style.display = 'none';
+    }
+  };
+
+  $('#batch-stop').onclick = async () => {
+    await invoke('batch_cancel');
+    toast('已发送中止指令…');
+  };
+
+  listen('batch:log', (e) => appendLog(e.payload));
+  listen('batch:progress', (e) => {
+    const s = e.payload;
+    $('#batch-prog-bar').style.width = `${(s.overallPercent || 0).toFixed(1)}%`;
+    const step = s.maxStep > 0 ? ` · 步数 ${s.currentStep}/${s.maxStep}` : '';
+    const wf = s.currentWorkflow ? ` · ${s.currentWorkflow}` : '';
+    $('#batch-status').textContent = `已完成 ${s.completed}/${s.total}${wf}${step}`;
+  });
+
+  Bridge.registerBatchSink((msg) => {
+    if (msg.action === 'reload-workflows') {
+      loadSettings();
+      return;
+    }
+    const pos = $('#batch-pos');
+    const neg = $('#batch-neg');
+    if (msg.action === 'replace') pos.value = msg.text;
+    else if (msg.action === 'append') pos.value = pos.value.trim() ? `${pos.value.trimEnd()}\n${msg.text}` : msg.text;
+    else if (msg.action === 'negative') neg.value = msg.text;
+    else if (msg.action === 'negative-append') neg.value = neg.value.trim() ? `${neg.value.trimEnd()}, ${msg.text}` : msg.text;
+    updatePlan();
+  });
+
+  loadSettings();
+
+  return {
+    onActivated: () => loadSettings(),
+    onDeactivated: () => saveSettings(),
+    onFilesDropped: (paths) => {
+      if (paths.length) {
+        if (!imgMode) {
+          root.querySelector('input[name="batch-mode"][value="i2i"]').click();
+        }
+        addImgPaths(paths);
+      }
+    },
+  };
+}

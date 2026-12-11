@@ -1,0 +1,150 @@
+// Tauri v2 全局 API 封装（启用 withGlobalTauri: true，无需任何 npm 构建步骤）
+
+function getTauri() {
+  return window.__TAURI__ || null;
+}
+
+export async function invoke(cmd, args = {}) {
+  const t = getTauri();
+  if (!t?.core?.invoke) {
+    throw new Error('未检测到 Tauri 运行环境');
+  }
+  return t.core.invoke(cmd, args);
+}
+
+export async function listen(eventName, handler) {
+  const t = getTauri();
+  if (!t?.event?.listen) {
+    return () => {};
+  }
+  return t.event.listen(eventName, handler);
+}
+
+export function fileToSrc(path) {
+  if (!path) return '';
+  const t = getTauri();
+  if (t?.core?.convertFileSrc) {
+    return t.core.convertFileSrc(path);
+  }
+  return `file:///${path.replace(/\\/g, '/')}`;
+}
+
+export async function openDialog(options = {}) {
+  const t = getTauri();
+  if (!t?.dialog?.open) {
+    throw new Error('Tauri dialog 插件未就绪');
+  }
+  return t.dialog.open(options);
+}
+
+export async function copyText(text) {
+  if (!text) return false;
+  try {
+    await navigator.clipboard.writeText(text);
+    return true;
+  } catch {
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.style.position = 'fixed';
+    ta.style.opacity = '0';
+    document.body.appendChild(ta);
+    ta.select();
+    const ok = document.execCommand('copy');
+    document.body.removeChild(ta);
+    return ok;
+  }
+}
+
+export function toast(message, type = '') {
+  const root = document.getElementById('toast-container');
+  if (!root) return;
+  const el = document.createElement('div');
+  el.className = `toast ${type}`.trim();
+  el.textContent = message;
+  root.appendChild(el);
+  setTimeout(() => {
+    el.style.opacity = '0';
+    el.style.transition = 'opacity 0.25s';
+    setTimeout(() => el.remove(), 260);
+  }, 2600);
+}
+
+export function escapeHtml(str) {
+  return String(str ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+export function formatBytes(bytes) {
+  if (!bytes || bytes <= 0) return '0 B';
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / 1024 / 1024).toFixed(2)} MB`;
+}
+
+export function showModal({ title, headerActionsEl, bodyEl, footerEl, width, height, flexBody = false }) {
+  const root = document.getElementById('modal-root');
+  root.innerHTML = '';
+  const dlg = document.createElement('div');
+  dlg.className = 'modal-dialog';
+  if (width) dlg.style.width = width;
+  if (height) dlg.style.height = height;
+
+  const head = document.createElement('div');
+  head.className = 'modal-header';
+  const titleEl = document.createElement('span');
+  titleEl.className = 'card-title';
+  titleEl.textContent = title;
+  head.appendChild(titleEl);
+
+  const headRight = document.createElement('div');
+  headRight.className = 'row';
+  headRight.style.gap = '8px';
+  if (headerActionsEl) headRight.appendChild(headerActionsEl);
+  const closeBtn = document.createElement('button');
+  closeBtn.className = 'btn btn-sm';
+  closeBtn.textContent = '关闭';
+  closeBtn.onclick = closeModal;
+  headRight.appendChild(closeBtn);
+  head.appendChild(headRight);
+
+  const body = document.createElement('div');
+  body.className = flexBody ? 'modal-body flex-body' : 'modal-body';
+  if (typeof bodyEl === 'string') body.innerHTML = bodyEl;
+  else if (bodyEl) body.appendChild(bodyEl);
+
+  dlg.appendChild(head);
+  dlg.appendChild(body);
+
+  if (footerEl) {
+    const foot = document.createElement('div');
+    foot.className = 'modal-footer';
+    foot.appendChild(footerEl);
+    dlg.appendChild(foot);
+  }
+
+  root.appendChild(dlg);
+  root.classList.remove('hidden');
+  root.onclick = (e) => {
+    if (e.target === root) closeModal();
+  };
+}
+
+export function showImageLightbox(src, title = '图片原图预览') {
+  if (!src) return;
+  const wrap = document.createElement('div');
+  wrap.style.textAlign = 'center';
+  wrap.innerHTML = `<img class="lightbox-img" src="${escapeHtml(src)}" alt="${escapeHtml(title)}" />`;
+  showModal({ title, bodyEl: wrap, width: 'min(95vw, 1280px)' });
+}
+
+export function closeModal() {
+  document.querySelectorAll('.picker-popover').forEach((el) => el.remove());
+  document.querySelectorAll('.picker-trigger.open').forEach((el) => el.classList.remove('open'));
+  const root = document.getElementById('modal-root');
+  root.classList.add('hidden');
+  root.innerHTML = '';
+}

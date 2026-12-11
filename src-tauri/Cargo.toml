@@ -1,0 +1,62 @@
+[package]
+name = "drawbench"
+version = "2.0.0"
+description = "DrawBench 出图工作台（Rust + Tauri v2 重构版）"
+authors = ["DrawBench"]
+edition = "2021"
+
+[lib]
+name = "drawbench_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[[bin]]
+name = "DrawBench"
+path = "src/main.rs"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = ["protocol-asset"] }
+tauri-plugin-dialog = "2"
+tauri-plugin-opener = "2"
+
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["full"] }
+tokio-util = "0.7"
+futures-util = "0.3"
+reqwest = { version = "0.12", default-features = false, features = ["json", "multipart", "native-tls"] }
+tokio-tungstenite = { version = "0.26", features = ["native-tls"] }
+
+# 纯 Rust 图像处理（替代 Windows WIC + Python Pillow）
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "bmp", "gif", "tiff"] }
+fast_image_resize = "5"
+ab_glyph = "0.2"
+flate2 = "1"
+
+# WD14 本地 ONNX 推理（运行时动态加载 onnxruntime.dll，便携且零下载/零链接报错）
+ort = { version = "=2.0.0-rc.10", default-features = false, features = ["std", "load-dynamic"] }
+
+# 工具与基础库
+parking_lot = "0.12"
+sha2 = "0.10"
+hex = "0.4"
+rand = "0.8"
+uuid = { version = "1", features = ["v4"] }
+regex = "1"
+chrono = "0.4"
+walkdir = "2"
+url = "2"
+urlencoding = "2"
+dirs = "5"
+thiserror = "2"
+
+[profile.dev]
+debug = 0
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true

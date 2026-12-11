@@ -1,0 +1,11 @@
+# Build artifacts & generated files
+/dist/
+/src-tauri/target/
+/src-tauri/gen/
+/src-tauri/tests/
+
+# Runtime user data, models, and local binaries (never commit personal configs)
+/data/
+/models/
+onnxruntime.dll
+*.log

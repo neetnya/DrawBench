@@ -1,0 +1,995 @@
+use super::models::*;
+use parking_lot::Mutex;
+use rand::Rng;
+use serde::Deserialize;
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
+use std::time::SystemTime;
+
+pub const BANK_FILE_NAME: &str = "tagGroup_modular.json";
+const DEFAULT_EARS_RARE_PROB: f64 = 0.15;
+const REJECTION_ATTEMPTS: usize = 8;
+
+#[derive(Debug, Clone, Deserialize)]
+struct RatingPoolRaw {
+    #[serde(default)]
+    sfw: Option<Vec<String>>,
+    #[serde(default)]
+    nsfw: Option<Vec<String>>,
+    #[serde(default = "default_pick")]
+    pick: i32,
+    #[serde(default, alias = "pickMin")]
+    pick_min: Option<i32>,
+    #[serde(default, alias = "pickMax")]
+    pick_max: Option<i32>,
+    #[serde(default)]
+    both: bool,
+    #[serde(default, alias = "triggerProbability")]
+    trigger_probability: Option<f64>,
+    #[serde(default, alias = "rareProbability")]
+    rare_probability: Option<f64>,
+    #[serde(default)]
+    weights: Option<HashMap<String, i32>>,
+    #[serde(default, alias = "multiPerson")]
+    multi_person: Option<Vec<String>>,
+    #[serde(default, alias = "extraDrawOn")]
+    extra_draw_on: Option<Vec<String>>,
+}
+
+fn default_pick() -> i32 {
+    1
+}
+
+struct CompiledPool {
+    raw: RatingPoolRaw,
+    sfw_all: Vec<String>,
+    sfw_single: Vec<String>,
+    nsfw_all: Vec<String>,
+    nsfw_single: Vec<String>,
+    merged_all: Vec<String>,
+    merged_single: Vec<String>,
+    extra_draw_on: Option<HashSet<String>>,
+    weights_ci: Option<HashMap<String, i32>>,
+}
+
+impl CompiledPool {
+    fn new(raw: RatingPoolRaw, multi_person_ci: &HashSet<String>) -> Self {
+        let sfw_all = raw.sfw.clone().unwrap_or_default();
+        let nsfw_all = raw.nsfw.clone().unwrap_or_default();
+        let sfw_single = filter_single(&sfw_all, multi_person_ci);
+        let nsfw_single = filter_single(&nsfw_all, multi_person_ci);
+        let merged_all = merge_both(&sfw_all, &nsfw_all);
+        let merged_single = merge_both(&sfw_single, &nsfw_single);
+        let extra_draw_on = raw.extra_draw_on.as_ref().filter(|v| !v.is_empty()).map(|v| {
+            v.iter().map(|s| s.to_ascii_lowercase()).collect()
+        });
+        let weights_ci = raw.weights.as_ref().filter(|m| !m.is_empty()).map(|m| {
+            m.iter().map(|(k, &v)| (k.to_ascii_lowercase(), v)).collect()
+        });
+
+        Self {
+            raw,
+            sfw_all,
+            sfw_single,
+            nsfw_all,
+            nsfw_single,
+            merged_all,
+            merged_single,
+            extra_draw_on,
+            weights_ci,
+        }
+    }
+
+    fn select_pools(&self, include_nsfw: bool, allow_multi: bool) -> Vec<&[String]> {
+        let sfw: &[String] = if allow_multi {
+            &self.sfw_all
+        } else {
+            &self.sfw_single
+        };
+        let nsfw: &[String] = if include_nsfw {
+            if allow_multi {
+                &self.nsfw_all
+            } else {
+                &self.nsfw_single
+            }
+        } else {
+            &[]
+        };
+
+        let has_sfw = !sfw.is_empty();
+        let has_nsfw = !nsfw.is_empty();
+
+        if !include_nsfw {
+            return if has_sfw { vec![sfw] } else { vec![] };
+        }
+
+        if self.raw.both && has_sfw && has_nsfw {
+            vec![sfw, nsfw]
+        } else if has_sfw && has_nsfw {
+            vec![if allow_multi {
+                &self.merged_all
+            } else {
+                &self.merged_single
+            }]
+        } else if has_sfw {
+            vec![sfw]
+        } else if has_nsfw {
+            vec![nsfw]
+        } else {
+            vec![]
+        }
+    }
+}
+
+struct CompiledBank {
+    modules: HashMap<String, HashMap<String, CompiledPool>>,
+    multi_person_ci: HashSet<String>,
+}
+
+impl CompiledBank {
+    fn empty() -> Self {
+        Self {
+            modules: HashMap::new(),
+            multi_person_ci: HashSet::new(),
+        }
+    }
+
+    fn get_pool(&self, module: &str, sub: &str) -> Option<&CompiledPool> {
+        self.modules
+            .get(&module.to_ascii_lowercase())?
+            .get(&sub.to_ascii_lowercase())
+    }
+}
+
+fn bank_cache() -> &'static Mutex<HashMap<PathBuf, (SystemTime, Arc<CompiledBank>)>> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, (SystemTime, Arc<CompiledBank>)>>> =
+        OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn load_bank(path: &Path) -> Result<Arc<CompiledBank>, String> {
+    if !path.is_file() {
+        return Err(format!("找不到词库文件：{}", path.display()));
+    }
+    let mtime = fs::metadata(path)
+        .and_then(|m| m.modified())
+        .unwrap_or(SystemTime::UNIX_EPOCH);
+
+    let canonical = path.to_path_buf();
+    {
+        let cache = bank_cache().lock();
+        if let Some((cached_time, bank)) = cache.get(&canonical) {
+            if *cached_time == mtime {
+                return Ok(bank.clone());
+            }
+        }
+    }
+
+    let content = fs::read_to_string(path)
+        .map_err(|e| format!("读取词库文件失败（{}）：{e}", path.display()))?;
+    let content = content.trim_start_matches('\u{feff}');
+    let parsed: HashMap<String, HashMap<String, RatingPoolRaw>> = serde_json::from_str(content)
+        .map_err(|e| format!("解析词库 JSON 失败（{}）：{e}", path.display()))?;
+
+    let mut bank = CompiledBank::empty();
+    for (mod_name, sub_map) in parsed {
+        let mut compiled_subs = HashMap::new();
+        for (sub_name, raw_pool) in sub_map {
+            let mut pool_mp = HashSet::new();
+            if let Some(mps) = &raw_pool.multi_person {
+                for mp in mps {
+                    let lc = mp.to_ascii_lowercase();
+                    pool_mp.insert(lc.clone());
+                    bank.multi_person_ci.insert(lc);
+                }
+            }
+            compiled_subs.insert(sub_name.to_ascii_lowercase(), CompiledPool::new(raw_pool, &pool_mp));
+        }
+        bank.modules.insert(mod_name.to_ascii_lowercase(), compiled_subs);
+    }
+
+    let arc = Arc::new(bank);
+    bank_cache().lock().insert(canonical, (mtime, arc.clone()));
+    Ok(arc)
+}
+
+fn load_required_sfw(path: &Path, module: &str, sub: &str) -> Result<Vec<String>, String> {
+    let bank = load_bank(path)?;
+    if let Some(pool) = bank.get_pool(module, sub) {
+        if !pool.sfw_all.is_empty() {
+            return Ok(pool.sfw_all.clone());
+        }
+    }
+    Err(format!("词池 {module}.{sub}.sfw 缺失或为空。"))
+}
+
+pub fn get_combo_catalog(engine_dir: &Path) -> GachaComboCatalog {
+    let fallback_hair = [
+        "short_hair",
+        "medium_hair",
+        "long_hair",
+        "very_long_hair",
+        "absurdly_long_hair",
+    ];
+    let fallback_breasts = [
+        "small_breasts",
+        "breasts",
+        "large_breasts",
+        "huge_breasts",
+        "gigantic_breasts",
+    ];
+
+    let bank_path = engine_dir.join(BANK_FILE_NAME);
+    let bank = load_bank(&bank_path).ok();
+
+    let hair_tags: Vec<String> = bank
+        .as_ref()
+        .and_then(|b| b.get_pool("hair", "hair_length"))
+        .filter(|p| !p.sfw_all.is_empty())
+        .map(|p| p.sfw_all.clone())
+        .unwrap_or_else(|| fallback_hair.iter().map(|s| s.to_string()).collect());
+
+    let breast_tags: Vec<String> = bank
+        .as_ref()
+        .and_then(|b| b.get_pool("body_parts", "breasts_size"))
+        .filter(|p| !p.sfw_all.is_empty())
+        .map(|p| p.sfw_all.clone())
+        .unwrap_or_else(|| fallback_breasts.iter().map(|s| s.to_string()).collect());
+
+    GachaComboCatalog {
+        hair_lengths: build_combo_list(&hair_tags),
+        breasts_sizes: build_combo_list(&breast_tags),
+    }
+}
+
+fn build_combo_list(tags: &[String]) -> Vec<ComboOption> {
+    let mut items = vec![
+        ComboOption {
+            value: NONE_CHOICE.into(),
+            label: "不指定".into(),
+        },
+        ComboOption {
+            value: RANDOM_CHOICE.into(),
+            label: "随机".into(),
+        },
+    ];
+    for t in tags {
+        let label = match t.to_ascii_lowercase().as_str() {
+            "short_hair" => "短发",
+            "medium_hair" => "中长发",
+            "long_hair" => "长发",
+            "very_long_hair" => "超长发",
+            "absurdly_long_hair" => "极长发",
+            "small_breasts" => "贫乳",
+            "breasts" => "常规",
+            "large_breasts" => "巨乳",
+            "huge_breasts" => "爆乳",
+            "gigantic_breasts" => "超巨乳",
+            _ => t.as_str(),
+        };
+        items.push(ComboOption {
+            value: t.clone(),
+            label: label.to_string(),
+        });
+    }
+    items
+}
+
+struct SlotSpec {
+    module: &'static str,
+    sub: &'static str,
+    label: &'static str,
+    choice: String,
+    is_ears: bool,
+}
+
+fn bool_choice(enabled: bool) -> String {
+    if enabled {
+        RANDOM_CHOICE.into()
+    } else {
+        NONE_CHOICE.into()
+    }
+}
+
+pub fn roll(options: &GachaOptions, engine_dir: &Path) -> GachaRunOutcome {
+    let slots = vec![
+        SlotSpec {
+            module: "hair",
+            sub: "hair_color",
+            label: "发色",
+            choice: bool_choice(!options.character && options.hair_color),
+            is_ears: false,
+        },
+        SlotSpec {
+            module: "hair",
+            sub: "hair_length",
+            label: "发长",
+            choice: options.selected_hair_length.clone(),
+            is_ears: false,
+        },
+        SlotSpec {
+            module: "hair",
+            sub: "hair_styles",
+            label: "发型",
+            choice: bool_choice(!options.character && options.hair_styles),
+            is_ears: false,
+        },
+        SlotSpec {
+            module: "face_and_eyes",
+            sub: "eyes",
+            label: "瞳色/眼型",
+            choice: bool_choice(!options.character && options.eyes),
+            is_ears: false,
+        },
+        SlotSpec {
+            module: "face_and_eyes",
+            sub: "face_and_expression",
+            label: "表情",
+            choice: bool_choice(!options.character && options.face_and_expression),
+            is_ears: false,
+        },
+        SlotSpec {
+            module: "face_and_eyes",
+            sub: "ears",
+            label: "兽耳",
+            choice: if options.ears_mode.is_empty() {
+                NONE_CHOICE.into()
+            } else {
+                RANDOM_CHOICE.into()
+            },
+            is_ears: true,
+        },
+        SlotSpec {
+            module: "body_parts",
+            sub: "breasts_size",
+            label: "胸部尺寸",
+            choice: options.selected_breasts_size.clone(),
+            is_ears: false,
+        },
+        SlotSpec {
+            module: "body_parts",
+            sub: "details",
+            label: "细节",
+            choice: bool_choice(!options.character && options.body_details),
+            is_ears: false,
+        },
+        SlotSpec {
+            module: "attire_and_accessories",
+            sub: "accessories",
+            label: "配饰",
+            choice: bool_choice(options.accessories),
+            is_ears: false,
+        },
+        SlotSpec {
+            module: "attire_and_accessories",
+            sub: "legwear",
+            label: "袜类/腿饰",
+            choice: bool_choice(options.legwear),
+            is_ears: false,
+        },
+        SlotSpec {
+            module: "attire_and_accessories",
+            sub: "footwear",
+            label: "鞋类",
+            choice: if options.no_shoes {
+                "no_shoes".into()
+            } else {
+                bool_choice(options.footwear)
+            },
+            is_ears: false,
+        },
+    ];
+
+    let needs_modular = slots.iter().any(|s| !s.choice.is_empty())
+        || !options.attire_mode.is_empty()
+        || !options.action_mode.is_empty()
+        || !options.scene_mode.is_empty();
+
+    let bank = if needs_modular {
+        match load_bank(&engine_dir.join(BANK_FILE_NAME)) {
+            Ok(b) => b,
+            Err(err) => return fail_outcome(err),
+        }
+    } else {
+        Arc::new(CompiledBank::empty())
+    };
+
+    let artists = if options.artist {
+        match load_required_sfw(&engine_dir.join("tagGroup_artists.json"), "artists", "artist") {
+            Ok(v) => Some(v),
+            Err(err) => return fail_outcome(err),
+        }
+    } else {
+        None
+    };
+
+    let characters = if options.character {
+        match load_required_sfw(
+            &engine_dir.join("tagGroup_characters.json"),
+            "characters",
+            "character",
+        ) {
+            Ok(v) => Some(v),
+            Err(err) => return fail_outcome(err),
+        }
+    } else {
+        None
+    };
+
+    let mut active_slots = Vec::new();
+    for slot in &slots {
+        if slot.choice.is_empty() {
+            continue;
+        }
+        if slot.choice != RANDOM_CHOICE {
+            active_slots.push((slot, Some(slot.choice.as_str()), None, Vec::new()));
+            continue;
+        }
+        if let Some(compiled) = bank.get_pool(slot.module, slot.sub) {
+            let pools = compiled.select_pools(options.include_nsfw, options.allow_multi_person);
+            if !pools.is_empty() {
+                active_slots.push((slot, None, Some(compiled), pools));
+            }
+        }
+    }
+
+    let get_opt_pool = |active: bool, module: &str, sub: &str| {
+        if !active {
+            return (None, Vec::new());
+        }
+        match bank.get_pool(module, sub) {
+            Some(p) => (Some(p), p.select_pools(options.include_nsfw, options.allow_multi_person)),
+            None => (None, Vec::new()),
+        }
+    };
+
+    let (outfits_p, outfits_lists) = get_opt_pool(
+        matches!(options.attire_mode.as_str(), RANDOM_CHOICE | OUTFITS_CHOICE),
+        "attire_and_accessories",
+        "outfits",
+    );
+    let (tops_p, tops_lists) = get_opt_pool(
+        matches!(options.attire_mode.as_str(), RANDOM_CHOICE | TOPS_BOTTOMS_CHOICE),
+        "attire_and_accessories",
+        "tops",
+    );
+    let (bottoms_p, bottoms_lists) = get_opt_pool(
+        matches!(options.attire_mode.as_str(), RANDOM_CHOICE | TOPS_BOTTOMS_CHOICE),
+        "attire_and_accessories",
+        "bottoms",
+    );
+
+    let (posture_p, posture_lists) = get_opt_pool(
+        matches!(options.action_mode.as_str(), RANDOM_CHOICE | POSTURE_CHOICE),
+        "pose_and_action",
+        "posture",
+    );
+    let (gestures_p, gestures_lists) = get_opt_pool(
+        matches!(options.action_mode.as_str(), RANDOM_CHOICE | GESTURES_CHOICE),
+        "pose_and_action",
+        "gestures",
+    );
+
+    let (locations_p, locations_lists) = get_opt_pool(
+        matches!(options.scene_mode.as_str(), RANDOM_CHOICE | LOCATIONS_CHOICE),
+        "scene_and_composition",
+        "locations",
+    );
+    let (backgrounds_p, backgrounds_lists) = get_opt_pool(
+        matches!(options.scene_mode.as_str(), RANDOM_CHOICE | BACKGROUNDS_CHOICE),
+        "scene_and_composition",
+        "backgrounds",
+    );
+
+    let has_attire = !options.attire_mode.is_empty()
+        && (!outfits_lists.is_empty() || !tops_lists.is_empty() || !bottoms_lists.is_empty());
+    let has_action =
+        !options.action_mode.is_empty() && (!posture_lists.is_empty() || !gestures_lists.is_empty());
+    let has_scene =
+        !options.scene_mode.is_empty() && (!locations_lists.is_empty() || !backgrounds_lists.is_empty());
+
+    if artists.is_none()
+        && characters.is_none()
+        && active_slots.is_empty()
+        && !has_attire
+        && !has_action
+        && !has_scene
+        && options.prefix_tags.trim().is_empty()
+        && options.suffix_tags.trim().is_empty()
+    {
+        return fail_outcome("请至少勾选或选择一个要抽取的模块，或填写前置/后置提示词。".into());
+    }
+
+    let prefix_list = split_fixed_tags(&options.prefix_tags);
+    let suffix_list = split_fixed_tags(&options.suffix_tags);
+    let repeat = options.repeat.clamp(1, 99) as usize;
+    let mut rng = rand::thread_rng();
+    let mut items = Vec::with_capacity(repeat);
+
+    struct RollState<'a> {
+        bank: &'a CompiledBank,
+        replace_underscore: bool,
+        used_ci: HashSet<String>,
+        log_lines: Vec<String>,
+        drawn_tags: Vec<String>,
+        has_multi_person_tag: bool,
+    }
+
+    impl RollState<'_> {
+        fn record(&mut self, module: &str, sub: &str, label: &str, raw_tag: &str) {
+            if raw_tag.is_empty() {
+                return;
+            }
+            add_used_tag(&mut self.used_ci, raw_tag);
+            if self.bank.multi_person_ci.contains(&raw_tag.to_ascii_lowercase()) {
+                self.has_multi_person_tag = true;
+            }
+            let formatted = format_tag(raw_tag, self.replace_underscore);
+            self.log_lines
+                .push(format!("[{module}.{sub}] {label}：{formatted}"));
+            self.drawn_tags.push(formatted);
+        }
+    }
+
+    for _ in 0..repeat {
+        let mut tags = Vec::new();
+        let mut state = RollState {
+            bank: &bank,
+            replace_underscore: options.replace_underscore_with_space,
+            used_ci: HashSet::new(),
+            log_lines: Vec::new(),
+            drawn_tags: Vec::new(),
+            has_multi_person_tag: false,
+        };
+
+        for t in &prefix_list {
+            add_used_tag(&mut state.used_ci, t);
+        }
+        for t in &suffix_list {
+            add_used_tag(&mut state.used_ci, t);
+        }
+
+        if let Some(artist_pool) = &artists {
+            let picked = &artist_pool[rng.gen_range(0..artist_pool.len())];
+            let artist = format!("@{}", escape_parens(picked.trim_start_matches('@')));
+            add_used_tag(&mut state.used_ci, &artist);
+            state.log_lines.push(format!("[artists.artist] 画师：{artist}"));
+            tags.push(artist);
+        }
+
+        if let Some(char_pool) = &characters {
+            let character = draw_unique(char_pool, &state.used_ci, &mut rng, None, None);
+            state.record("characters", "character", "角色", &character);
+        }
+
+        for (slot, fixed_tag, compiled_opt, pools) in &active_slots {
+            if let Some(fixed) = fixed_tag {
+                let lbl = format!("{}（指定）", slot.label);
+                state.record(slot.module, slot.sub, &lbl, fixed);
+                continue;
+            }
+            let Some(compiled) = compiled_opt else { continue };
+            let trigger_prob = if slot.is_ears {
+                if options.ears_mode == EARS_RARE_CHOICE {
+                    compiled.raw.rare_probability.unwrap_or(DEFAULT_EARS_RARE_PROB)
+                } else {
+                    1.0
+                }
+            } else {
+                compiled.raw.trigger_probability.unwrap_or(1.0)
+            };
+            if trigger_prob < 1.0 && rng.gen::<f64>() >= trigger_prob {
+                continue;
+            }
+
+            let effective_pick = resolve_pick_count(&compiled.raw, &mut rng);
+            let total_draws = if pools.len() == 1 {
+                effective_pick
+            } else {
+                effective_pick.max(pools.len())
+            };
+
+            for k in 0..total_draws {
+                let pool = pools[k % pools.len()];
+                let raw_tag =
+                    draw_unique(pool, &state.used_ci, &mut rng, compiled.weights_ci.as_ref(), None);
+                state.record(slot.module, slot.sub, slot.label, &raw_tag);
+
+                if let Some(extra_set) = &compiled.extra_draw_on {
+                    if extra_set.contains(&raw_tag.to_ascii_lowercase()) {
+                        let extra = draw_unique(
+                            pool,
+                            &state.used_ci,
+                            &mut rng,
+                            compiled.weights_ci.as_ref(),
+                            Some(extra_set),
+                        );
+                        let lbl = format!("{}（额外）", slot.label);
+                        state.record(slot.module, slot.sub, &lbl, &extra);
+                    }
+                }
+            }
+        }
+
+        if has_attire {
+            let mode = if options.attire_mode == RANDOM_CHOICE {
+                if rng.gen_bool(0.5) {
+                    OUTFITS_CHOICE
+                } else {
+                    TOPS_BOTTOMS_CHOICE
+                }
+            } else {
+                options.attire_mode.as_str()
+            };
+
+            if mode == OUTFITS_CHOICE && !outfits_lists.is_empty() {
+                let pool = outfits_lists[rng.gen_range(0..outfits_lists.len())];
+                let tag = draw_unique(
+                    pool,
+                    &state.used_ci,
+                    &mut rng,
+                    outfits_p.and_then(|p| p.weights_ci.as_ref()),
+                    None,
+                );
+                state.record("attire_and_accessories", "outfits", "套装", &tag);
+            } else if mode == TOPS_BOTTOMS_CHOICE {
+                if !tops_lists.is_empty() {
+                    let pool = tops_lists[rng.gen_range(0..tops_lists.len())];
+                    let tag = draw_unique(
+                        pool,
+                        &state.used_ci,
+                        &mut rng,
+                        tops_p.and_then(|p| p.weights_ci.as_ref()),
+                        None,
+                    );
+                    state.record("attire_and_accessories", "tops", "上衣", &tag);
+                }
+                if !bottoms_lists.is_empty() {
+                    let pool = bottoms_lists[rng.gen_range(0..bottoms_lists.len())];
+                    let tag = draw_unique(
+                        pool,
+                        &state.used_ci,
+                        &mut rng,
+                        bottoms_p.and_then(|p| p.weights_ci.as_ref()),
+                        None,
+                    );
+                    state.record("attire_and_accessories", "bottoms", "下装", &tag);
+                }
+            }
+        }
+
+        if has_action {
+            let mode = if options.action_mode == RANDOM_CHOICE {
+                if rng.gen_bool(0.5) {
+                    POSTURE_CHOICE
+                } else {
+                    GESTURES_CHOICE
+                }
+            } else {
+                options.action_mode.as_str()
+            };
+
+            if mode == POSTURE_CHOICE && !posture_lists.is_empty() {
+                let pool = posture_lists[rng.gen_range(0..posture_lists.len())];
+                let tag = draw_unique(
+                    pool,
+                    &state.used_ci,
+                    &mut rng,
+                    posture_p.and_then(|p| p.weights_ci.as_ref()),
+                    None,
+                );
+                state.record("pose_and_action", "posture", "全身姿势", &tag);
+            } else if mode == GESTURES_CHOICE && !gestures_lists.is_empty() {
+                let pool = gestures_lists[rng.gen_range(0..gestures_lists.len())];
+                let tag = draw_unique(
+                    pool,
+                    &state.used_ci,
+                    &mut rng,
+                    gestures_p.and_then(|p| p.weights_ci.as_ref()),
+                    None,
+                );
+                state.record("pose_and_action", "gestures", "手势", &tag);
+            }
+        }
+
+        if has_scene {
+            let mode = if options.scene_mode == RANDOM_CHOICE {
+                if rng.gen_bool(0.5) {
+                    LOCATIONS_CHOICE
+                } else {
+                    BACKGROUNDS_CHOICE
+                }
+            } else {
+                options.scene_mode.as_str()
+            };
+
+            if mode == LOCATIONS_CHOICE && !locations_lists.is_empty() {
+                let pool = locations_lists[rng.gen_range(0..locations_lists.len())];
+                let tag = draw_unique(
+                    pool,
+                    &state.used_ci,
+                    &mut rng,
+                    locations_p.and_then(|p| p.weights_ci.as_ref()),
+                    None,
+                );
+                state.record("scene_and_composition", "locations", "地点环境", &tag);
+            } else if mode == BACKGROUNDS_CHOICE && !backgrounds_lists.is_empty() {
+                let pool = backgrounds_lists[rng.gen_range(0..backgrounds_lists.len())];
+                let tag = draw_unique(
+                    pool,
+                    &state.used_ci,
+                    &mut rng,
+                    backgrounds_p.and_then(|p| p.weights_ci.as_ref()),
+                    None,
+                );
+                state.record("scene_and_composition", "backgrounds", "简单背景", &tag);
+            }
+        }
+
+        let suppress_one_girl = options.allow_multi_person && state.has_multi_person_tag;
+        append_fixed_tags(&prefix_list, &mut tags, suppress_one_girl);
+        tags.extend(state.drawn_tags);
+        append_fixed_tags(&suffix_list, &mut tags, false);
+
+        let prompt_text = tags.join(", ");
+        items.push(GachaDrawItem {
+            tags,
+            log_lines: state.log_lines,
+            prompt_text,
+        });
+    }
+
+    let all_text = items
+        .iter()
+        .map(|i| i.prompt_text.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    let mut report_parts = Vec::new();
+    for (idx, item) in items.iter().enumerate() {
+        let mut block = String::new();
+        if items.len() > 1 {
+            block.push_str(&format!("—— 第 {} 条 ——\n", idx + 1));
+        }
+        block.push_str(&item.log_lines.join("\n"));
+        report_parts.push(block);
+    }
+    let all_report = report_parts.join("\n\n");
+
+    GachaRunOutcome {
+        ok: !items.is_empty(),
+        failure: None,
+        items,
+        all_text,
+        all_report,
+    }
+}
+
+fn fail_outcome(msg: String) -> GachaRunOutcome {
+    GachaRunOutcome {
+        ok: false,
+        failure: Some(msg),
+        items: Vec::new(),
+        all_text: String::new(),
+        all_report: String::new(),
+    }
+}
+
+fn filter_single(source: &[String], multi_person_ci: &HashSet<String>) -> Vec<String> {
+    if source.is_empty() || multi_person_ci.is_empty() {
+        return source.to_vec();
+    }
+    source
+        .iter()
+        .filter(|t| !multi_person_ci.contains(&t.to_ascii_lowercase()))
+        .cloned()
+        .collect()
+}
+
+fn merge_both(sfw: &[String], nsfw: &[String]) -> Vec<String> {
+    if sfw.is_empty() || nsfw.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(sfw.len() + nsfw.len());
+    out.extend_from_slice(sfw);
+    out.extend_from_slice(nsfw);
+    out
+}
+
+fn resolve_pick_count(pool: &RatingPoolRaw, rng: &mut impl Rng) -> usize {
+    if let (Some(pmin), Some(pmax)) = (pool.pick_min, pool.pick_max) {
+        let min = pmin.clamp(1, 8);
+        let max = pmax.clamp(min, 8);
+        return if min == max {
+            min as usize
+        } else {
+            rng.gen_range(min..=max) as usize
+        };
+    }
+    pool.pick.clamp(1, 4) as usize
+}
+
+fn draw_unique(
+    pool: &[String],
+    used_ci: &HashSet<String>,
+    rng: &mut impl Rng,
+    weights_ci: Option<&HashMap<String, i32>>,
+    exclude_ci: Option<&HashSet<String>>,
+) -> String {
+    let count = pool.len();
+    if count == 0 {
+        return String::new();
+    }
+
+    if weights_ci.map(|w| w.is_empty()).unwrap_or(true) {
+        let attempts = REJECTION_ATTEMPTS.min(count);
+        for _ in 0..attempts {
+            let cand = &pool[rng.gen_range(0..count)];
+            if is_tag_used(used_ci, cand) {
+                continue;
+            }
+            if exclude_ci.map(|s| s.contains(&cand.to_ascii_lowercase())).unwrap_or(false) {
+                continue;
+            }
+            return cand.clone();
+        }
+
+        let mut selected: Option<&String> = None;
+        let mut available = 0usize;
+        for tag in pool {
+            if is_tag_used(used_ci, tag) {
+                continue;
+            }
+            if exclude_ci.map(|s| s.contains(&tag.to_ascii_lowercase())).unwrap_or(false) {
+                continue;
+            }
+            available += 1;
+            if rng.gen_range(0..available) == 0 {
+                selected = Some(tag);
+            }
+        }
+        return selected
+            .cloned()
+            .unwrap_or_else(|| pool[rng.gen_range(0..count)].clone());
+    }
+
+    let weights = weights_ci.unwrap();
+    let mut candidates: Vec<(&String, i32)> = Vec::with_capacity(count);
+    let mut total_weight = 0i32;
+    for tag in pool {
+        if is_tag_used(used_ci, tag) {
+            continue;
+        }
+        let lc = tag.to_ascii_lowercase();
+        if exclude_ci.map(|s| s.contains(&lc)).unwrap_or(false) {
+            continue;
+        }
+        let w = *weights.get(&lc).unwrap_or(&1);
+        if w <= 0 {
+            continue;
+        }
+        candidates.push((tag, w));
+        total_weight = total_weight.saturating_add(w);
+    }
+
+    if candidates.is_empty() {
+        return pool[rng.gen_range(0..count)].clone();
+    }
+    if candidates.len() == 1 || total_weight <= 0 {
+        return candidates[0].0.clone();
+    }
+
+    let mut roll = rng.gen_range(0..total_weight);
+    for (tag, w) in &candidates {
+        if roll < *w {
+            return (*tag).clone();
+        }
+        roll -= *w;
+    }
+    candidates.last().unwrap().0.clone()
+}
+
+fn add_used_tag(used: &mut HashSet<String>, raw: &str) {
+    if raw.trim().is_empty() {
+        return;
+    }
+    if !raw.contains(',') {
+        let t = raw.trim().to_ascii_lowercase();
+        used.insert(normalize_key(&t));
+        used.insert(t);
+        return;
+    }
+    used.insert(raw.trim().to_ascii_lowercase());
+    for part in raw.split(',') {
+        let t = part.trim().to_ascii_lowercase();
+        if !t.is_empty() {
+            used.insert(normalize_key(&t));
+            used.insert(t);
+        }
+    }
+}
+
+fn is_tag_used(used: &HashSet<String>, raw: &str) -> bool {
+    if used.is_empty() || raw.is_empty() {
+        return false;
+    }
+    let lc = raw.to_ascii_lowercase();
+    if used.contains(&lc) {
+        return true;
+    }
+    if !lc.contains(',') {
+        return used.contains(&normalize_key(&lc));
+    }
+    for part in lc.split(',') {
+        let t = part.trim();
+        if !t.is_empty() && (used.contains(t) || used.contains(&normalize_key(t))) {
+            return true;
+        }
+    }
+    false
+}
+
+fn normalize_key(tag: &str) -> String {
+    if tag.contains(' ') {
+        tag.replace(' ', "_")
+    } else {
+        tag.to_string()
+    }
+}
+
+fn format_tag(raw: &str, replace_underscore: bool) -> String {
+    if raw.is_empty() {
+        return String::new();
+    }
+    let text = if !replace_underscore || is_kaomoji_or_symbol(raw) {
+        raw.to_string()
+    } else {
+        raw.replace('_', " ")
+    };
+    escape_parens(&text)
+}
+
+fn escape_parens(s: &str) -> String {
+    if !s.contains('(') && !s.contains(')') {
+        return s.to_string();
+    }
+    let mut out = String::with_capacity(s.len() + 4);
+    let mut prev_backslash = false;
+    for c in s.chars() {
+        if (c == '(' || c == ')') && !prev_backslash {
+            out.push('\\');
+        }
+        out.push(c);
+        prev_backslash = c == '\\' && !prev_backslash;
+    }
+    out
+}
+
+fn is_kaomoji_or_symbol(tag: &str) -> bool {
+    if matches!(tag, "3_3" | "0_0" | "o_o" | "x_x" | "t_t") {
+        return true;
+    }
+    tag.chars()
+        .any(|c| matches!(c, '^' | '@' | '=' | '+' | '.' | '>' | '<' | ';' | ':' | '\\' | '/'))
+}
+
+fn split_fixed_tags(raw: &str) -> Vec<String> {
+    raw.split(',')
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string())
+        .collect()
+}
+
+fn append_fixed_tags(source: &[String], target: &mut Vec<String>, suppress_one_girl: bool) {
+    for part in source {
+        if suppress_one_girl
+            && (part.eq_ignore_ascii_case("1girl") || part.eq_ignore_ascii_case("solo"))
+        {
+            continue;
+        }
+        target.push(part.clone());
+    }
+}

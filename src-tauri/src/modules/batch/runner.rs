@@ -1,0 +1,331 @@
+use super::builder::{build_workflow_json, validate_workflow, Img2ImgInput};
+use super::models::{BatchSettings, LoraConfigItem, WorkflowApiConfig};
+use super::progress::{BatchProgressSnapshot, ComfyProgressMonitor};
+use crate::core::comfy::ComfyClient;
+use crate::core::image_prep;
+use rand::Rng;
+use serde::{Deserialize, Serialize};
+use std::path::Path;
+use std::sync::Arc;
+use tokio_util::sync::CancellationToken;
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BatchRunRequest {
+    pub base_url: String,
+    pub workflow_ids: Vec<String>,
+    pub prompts: Vec<String>,
+    pub negative_prompt: String,
+    pub count_per_prompt: usize,
+    pub date_suffix: String,
+    pub fixed_seed: Option<i64>,
+    #[serde(default = "default_true")]
+    pub lock_seed: bool,
+    #[serde(default)]
+    pub global_lock_seed: bool,
+    #[serde(default)]
+    pub img2img_paths: Vec<String>,
+    #[serde(default)]
+    pub img2img_path: Option<String>,
+    #[serde(default)]
+    pub img2img_max_pixels: Option<i64>,
+    #[serde(default)]
+    pub img2img_max_long_edge: Option<i32>,
+    #[serde(default)]
+    pub img2img_denoise: Option<f64>,
+    #[serde(default)]
+    pub queued_loras: Vec<String>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BatchRunSummary {
+    pub submitted: usize,
+    pub completed: usize,
+    pub failed: usize,
+    pub cancelled: bool,
+    pub message: String,
+}
+
+fn random_seed() -> i64 {
+    rand::thread_rng().gen_range(1..=9_999_999_999_999i64)
+}
+
+pub async fn run_batch(
+    req: BatchRunRequest,
+    settings: BatchSettings,
+    cancel: CancellationToken,
+    emit_log: Arc<dyn Fn(String) + Send + Sync>,
+    emit_progress: Arc<dyn Fn(BatchProgressSnapshot) + Send + Sync>,
+) -> Result<BatchRunSummary, String> {
+    let workflows: Vec<WorkflowApiConfig> = settings
+        .workflows
+        .iter()
+        .filter(|w| {
+            req.workflow_ids
+                .iter()
+                .any(|id| id.eq_ignore_ascii_case(&w.id))
+        })
+        .cloned()
+        .collect();
+
+    if workflows.is_empty() {
+        return Err("请至少勾选一个工作流。".into());
+    }
+    for wf in &workflows {
+        validate_workflow(wf)?;
+    }
+
+    let prompts: Vec<String> = req
+        .prompts
+        .iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if prompts.is_empty() {
+        return Err("请至少输入一条正向提示词。".into());
+    }
+
+    let count_per_prompt = req.count_per_prompt.clamp(1, 500);
+    let client = ComfyClient::new(&req.base_url, None);
+
+    let queue_status = client.get_queue().await;
+    if !queue_status.reachable {
+        return Err(format!(
+            "无法连接到 ComfyUI（{}），请检查服务是否已启动。",
+            client.base_url()
+        ));
+    }
+    emit_log(format!(
+        "[INFO] 已连接 ComfyUI（运行中 {}，排队中 {}）",
+        queue_status.running, queue_status.pending
+    ));
+
+    // 整理图生图队列（兼容单张 img2img_path 与多张 img2img_paths）
+    let mut raw_i2i_paths: Vec<String> = req
+        .img2img_paths
+        .iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if raw_i2i_paths.is_empty() {
+        if let Some(single) = req
+            .img2img_path
+            .as_deref()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+        {
+            raw_i2i_paths.push(single.to_string());
+        }
+    }
+
+    let max_px = req
+        .img2img_max_pixels
+        .unwrap_or(settings.img2img_max_pixels)
+        .max(65536) as u64;
+    let max_edge = req
+        .img2img_max_long_edge
+        .unwrap_or(settings.img2img_max_long_edge)
+        .max(64) as u32;
+    let i2i_denoise = req
+        .img2img_denoise
+        .unwrap_or(settings.img2img_denoise)
+        .clamp(0.0, 1.0);
+
+    let mut prepared_i2i: Vec<Option<Img2ImgInput>> = Vec::new();
+    if raw_i2i_paths.is_empty() {
+        prepared_i2i.push(None);
+    } else {
+        for path_str in &raw_i2i_paths {
+            if cancel.is_cancelled() {
+                return Err("已取消。".into());
+            }
+            emit_log(format!("[INFO] 正在预处理参考图：{path_str}"));
+            let p_clone = path_str.clone();
+            let prepared = tokio::task::spawn_blocking(move || {
+                image_prep::prepare_img2img(Path::new(&p_clone), max_px, max_edge, 64)
+            })
+            .await
+            .map_err(|e| format!("图像预处理线程异常：{e}"))??;
+
+            let uploaded = client.upload_image(prepared.png_bytes).await?;
+            emit_log(format!(
+                "[INFO] 参考图已就绪：{uploaded}（输出 {}×{}，对齐 {}×{}，重绘强度 {:.2}）",
+                prepared.plan.width,
+                prepared.plan.height,
+                prepared.plan.padded_width,
+                prepared.plan.padded_height,
+                i2i_denoise
+            ));
+            prepared_i2i.push(Some(Img2ImgInput {
+                uploaded_path: uploaded,
+                output_width: prepared.plan.width,
+                output_height: prepared.plan.height,
+                needs_crop: prepared.plan.needs_crop,
+                denoise: i2i_denoise,
+            }));
+        }
+    }
+
+    // 若勾选了临时 LoRA 队列，则展开为 (工作流, 附加 LoRA) 列表
+    let effective_workflows: Vec<WorkflowApiConfig> = if req.queued_loras.is_empty() {
+        workflows
+    } else {
+        let mut expanded = Vec::new();
+        for wf in &workflows {
+            for lora_name in &req.queued_loras {
+                let mut clone = wf.clone();
+                let profile = settings
+                    .lora_profiles
+                    .iter()
+                    .find(|p| p.lora_name.trim().eq_ignore_ascii_case(lora_name.trim()));
+                let (sm, sc) = match profile {
+                    Some(p) => (p.default_strength_model, p.default_strength_clip),
+                    None => {
+                        let s = BatchSettings::default_lora_strength(lora_name);
+                        (s, s)
+                    }
+                };
+                if !clone
+                    .loras
+                    .iter()
+                    .any(|l| l.lora_name.trim().eq_ignore_ascii_case(lora_name.trim()))
+                {
+                    clone.loras.push(LoraConfigItem {
+                        enabled: true,
+                        lora_name: lora_name.trim().to_string(),
+                        strength_model: sm,
+                        strength_clip: sc,
+                    });
+                }
+                clone.name = format!("{} + {}", wf.name, lora_name);
+                expanded.push(clone);
+            }
+        }
+        expanded
+    };
+
+    let trigger_lookup = settings.build_trigger_lookup();
+    let total_tasks =
+        effective_workflows.len() * prompts.len() * count_per_prompt * prepared_i2i.len();
+
+    let err_logger = emit_log.clone();
+    let monitor = ComfyProgressMonitor::new(
+        client.clone(),
+        total_tasks,
+        emit_progress.clone(),
+        Arc::new(move |wf, reason| {
+            err_logger(format!("[ERROR] [{wf}] 执行失败：{reason}"));
+        }),
+    );
+    monitor.start().await;
+
+    let mut submitted = 0usize;
+    let mut submit_failed = 0usize;
+
+    // 按轮次循环（兼容全局锁定 seed：每轮随机一个 seed，本轮内全部提示词与工作流共用）
+    'outer: for round_idx in 0..count_per_prompt {
+        let round_seed = req.fixed_seed.unwrap_or_else(random_seed);
+
+        for (p_idx, prompt) in prompts.iter().enumerate() {
+            let prompt_seed = if let Some(fs) = req.fixed_seed {
+                fs
+            } else if req.global_lock_seed {
+                round_seed
+            } else {
+                random_seed()
+            };
+
+            for i2i in &prepared_i2i {
+                for wf in &effective_workflows {
+                    if cancel.is_cancelled() {
+                        break 'outer;
+                    }
+
+                    let current_seed = if let Some(fs) = req.fixed_seed {
+                        fs
+                    } else if req.global_lock_seed || req.lock_seed {
+                        prompt_seed
+                    } else {
+                        random_seed()
+                    };
+
+                    let json_payload = build_workflow_json(
+                        wf,
+                        &trigger_lookup,
+                        prompt,
+                        &req.negative_prompt,
+                        &req.date_suffix,
+                        current_seed,
+                        i2i.as_ref(),
+                    );
+
+                    let res = client.submit(json_payload).await;
+                    if res.is_ok() {
+                        submitted += 1;
+                        if let Some(pid) = res.prompt_id {
+                            monitor.track_prompt(pid, wf.name.clone());
+                        }
+                        emit_log(format!(
+                            "[OK] 已提交 ({submitted}/{total_tasks}) · {} · 提示词 #{} 第 {} 轮 · Seed {}",
+                            wf.name,
+                            p_idx + 1,
+                            round_idx + 1,
+                            current_seed
+                        ));
+                    } else {
+                        submit_failed += 1;
+                        emit_log(format!(
+                            "[ERROR] 提交失败 · {}：{}",
+                            wf.name,
+                            res.message.unwrap_or_else(|| "未知错误".into())
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    monitor.complete_submission();
+
+    let final_snap = monitor.wait_for_completion(&cancel).await;
+    let cancelled = cancel.is_cancelled();
+
+    if cancelled {
+        let pending = monitor.get_pending_prompt_ids();
+        emit_log(format!(
+            "[WARN] 正在中止：移除 {} 个排队任务并中断当前生成……",
+            pending.len()
+        ));
+        let _ = client.delete_pending(&pending).await;
+        let _ = client.interrupt().await;
+    }
+
+    monitor.stop();
+
+    let total_failed = submit_failed + final_snap.failed;
+    let message = if cancelled {
+        format!(
+            "已中止：完成 {}，失败 {}，已提交 {}",
+            final_snap.completed, total_failed, submitted
+        )
+    } else {
+        format!(
+            "批量提交完成：完成 {}/{}，失败 {}",
+            final_snap.completed, submitted, total_failed
+        )
+    };
+    emit_log(format!("[DONE] {message}"));
+
+    Ok(BatchRunSummary {
+        submitted,
+        completed: final_snap.completed,
+        failed: total_failed,
+        cancelled,
+        message,
+    })
+}

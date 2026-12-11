@@ -1,0 +1,130 @@
+import { listen } from './api.js';
+import { Bridge } from './state.js';
+import { mountBatchView } from './views/batch.js';
+import { mountGachaView } from './views/gacha.js';
+import { mountMetadataView } from './views/metadata.js';
+import { mountTaggerView } from './views/tagger.js';
+import { mountCollageView } from './views/collage.js';
+import { mountQuickSearchView } from './views/quicksearch.js';
+import { mountSettingsView } from './views/settings.js';
+
+const MODULES = [
+  {
+    id: 'batch',
+    title: '批量提交',
+    desc: '按工作流配置批量排队提交到 ComfyUI',
+    icon: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polygon points="6 4 20 12 6 20 6 4"></polygon></svg>`,
+    mount: mountBatchView,
+  },
+  {
+    id: 'gacha',
+    title: '提示词抽卡',
+    desc: '按模块化 Danbooru 词库随机生成提示词',
+    icon: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="3"></rect><circle cx="8.5" cy="8.5" r="1.2" fill="currentColor"></circle><circle cx="15.5" cy="15.5" r="1.2" fill="currentColor"></circle><circle cx="15.5" cy="8.5" r="1.2" fill="currentColor"></circle><circle cx="8.5" cy="15.5" r="1.2" fill="currentColor"></circle></svg>`,
+    mount: mountGachaView,
+  },
+  {
+    id: 'metadata',
+    title: '参数读取',
+    desc: '读取 ComfyUI / WebUI / NovelAI 图片内嵌参数',
+    icon: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2"></rect><circle cx="8.5" cy="8.5" r="1.5"></circle><polyline points="21 15 16 10 5 21"></polyline></svg>`,
+    mount: mountMetadataView,
+  },
+  {
+    id: 'tagger',
+    title: '反推标签',
+    desc: 'WD14 本地 ONNX 批量反推标签',
+    icon: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M20.59 13.41l-7.17 7.17a2 2 0 0 1-2.83 0L2 12V2h10l8.59 8.59a2 2 0 0 1 0 2.82z"></path><line x1="7" y1="7" x2="7.01" y2="7"></line></svg>`,
+    mount: mountTaggerView,
+  },
+  {
+    id: 'collage',
+    title: '对比图',
+    desc: '多模型对比拼图生成',
+    icon: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7"></rect><rect x="14" y="3" width="7" height="7"></rect><rect x="14" y="14" width="7" height="7"></rect><rect x="3" y="14" width="7" height="7"></rect></svg>`,
+    mount: mountCollageView,
+  },
+  {
+    id: 'quick-search',
+    title: '快捷搜索',
+    desc: '按预设网址模板快速打开默认浏览器搜索',
+    icon: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"></circle><line x1="21" y1="21" x2="16.65" y2="16.65"></line></svg>`,
+    mount: mountQuickSearchView,
+  },
+];
+
+const mounted = new Map();
+let activeId = null;
+
+function ensureMounted(id) {
+  if (mounted.has(id)) return mounted.get(id);
+  const host = document.getElementById('content-host');
+  const page = document.createElement('section');
+  page.className = 'module-page';
+  page.dataset.module = id;
+  host.appendChild(page);
+
+  let controller = {};
+  if (id === 'settings') {
+    controller = mountSettingsView(page) || {};
+  } else {
+    const mod = MODULES.find((m) => m.id === id);
+    if (mod) controller = mod.mount(page) || {};
+  }
+
+  const entry = { page, controller };
+  mounted.set(id, entry);
+  return entry;
+}
+
+function switchModule(id) {
+  if (activeId === id) return;
+  if (activeId && mounted.has(activeId)) {
+    const prev = mounted.get(activeId);
+    prev.page.classList.remove('active');
+    prev.controller?.onDeactivated?.();
+  }
+
+  const next = ensureMounted(id);
+  next.page.classList.add('active');
+  next.controller?.onActivated?.();
+  activeId = id;
+
+  document.querySelectorAll('.nav-btn').forEach((btn) => {
+    btn.classList.toggle('active', btn.dataset.module === id);
+  });
+}
+
+function initShell() {
+  const navList = document.getElementById('nav-list');
+  for (const mod of MODULES) {
+    const btn = document.createElement('button');
+    btn.className = 'nav-btn';
+    btn.dataset.module = mod.id;
+    btn.title = mod.desc;
+    btn.innerHTML = `<span class="nav-icon" aria-hidden="true">${mod.icon}</span><span>${mod.title}</span>`;
+    btn.onclick = () => switchModule(mod.id);
+    navList.appendChild(btn);
+  }
+
+  const settingsBtn = document.querySelector('.sidebar-bottom .nav-btn');
+  if (settingsBtn) {
+    settingsBtn.onclick = () => switchModule('settings');
+  }
+
+  Bridge.registerNavigate(switchModule);
+
+  // 预挂载批量提交以便第一时间接收来自抽卡/参数读取/反推的投递
+  ensureMounted('batch');
+  switchModule('batch');
+
+  // 路由 Tauri 原生文件拖放到当前激活模块
+  listen('tauri://drag-drop', (event) => {
+    const paths = event?.payload?.paths || [];
+    if (!paths.length || !activeId) return;
+    const cur = mounted.get(activeId);
+    cur?.controller?.onFilesDropped?.(paths);
+  });
+}
+
+window.addEventListener('DOMContentLoaded', initShell);
