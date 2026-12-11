@@ -118,8 +118,10 @@ function initShell() {
   ensureMounted('batch');
   switchModule('batch');
 
-  // 路由 Tauri 原生文件拖放到当前激活模块
+  // 路由 Tauri 文件拖放到当前激活模块（弹窗打开时忽略）
   listen('tauri://drag-drop', (event) => {
+    const modalRoot = document.getElementById('modal-root');
+    if (modalRoot && !modalRoot.classList.contains('hidden')) return;
     const paths = event?.payload?.paths || [];
     if (!paths.length || !activeId) return;
     const cur = mounted.get(activeId);

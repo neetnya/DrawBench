@@ -5,6 +5,7 @@ export function mountCollageView(root) {
   let models = []; // { name, selected }
   let selectedIdx = -1;
   let running = false;
+  let lastScannedDir = '';
 
   root.innerHTML = `
     <!-- 顶部目录条 -->
@@ -163,6 +164,7 @@ export function mountCollageView(root) {
 
   async function refreshModels() {
     const dir = $('#c-base').value.trim();
+    lastScannedDir = dir;
     if (!dir) {
       models = [];
       selectedIdx = -1;
@@ -210,14 +212,21 @@ export function mountCollageView(root) {
 
   async function runCollage() {
     if (running) return;
-    await saveSettings();
     const s = collectSettings();
     if (!s.lastDirectory) {
       toast('请先选择图片目录', 'error');
       return;
     }
+    if (!s.flatLayout && s.lastDirectory !== lastScannedDir) {
+      await refreshModels();
+    }
     const dryRun = $('#c-preview-only').checked;
     const selectedModels = models.filter((m) => m.selected).map((m) => m.name);
+    if (!s.flatLayout && !selectedModels.length) {
+      toast('请至少勾选一个模型文件夹', 'error');
+      return;
+    }
+    await saveSettings();
 
     running = true;
     $('#c-run').disabled = true;
@@ -258,6 +267,7 @@ export function mountCollageView(root) {
       }
     } catch (err) {
       appendLog(`[ERROR] ${err}`);
+      $('#c-prog-text').textContent = '已中止或失败';
       toast(String(err), 'error');
     } finally {
       running = false;
@@ -292,6 +302,7 @@ export function mountCollageView(root) {
 
   $('#c-mode').onchange = syncModeUi;
   $('#c-fmt').onchange = syncModeUi;
+  $('#c-base').onchange = refreshModels;
   $('#c-browse').onclick = async () => {
     const dir = await openDialog({ directory: true, multiple: false });
     if (dir) {

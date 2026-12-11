@@ -91,7 +91,13 @@ export function mountSettingsView(root) {
         </div>
         <button class="btn btn-sm" style="flex-shrink: 0;">打开</button>
       `;
-      card.querySelector('button').onclick = () => invoke('open_directory', { path: dirPath });
+      card.querySelector('button').onclick = async () => {
+        try {
+          await invoke('open_directory', { path: dirPath });
+        } catch (err) {
+          toast(`打开目录失败：${err}`, 'error');
+        }
+      };
       host.appendChild(card);
     }
 

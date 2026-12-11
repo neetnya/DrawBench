@@ -132,6 +132,7 @@ export function mountMetadataView(root) {
       const promptPreview = (p.positivePrompt || '').replace(/\s+/g, ' ').slice(0, 60);
       const row = document.createElement('div');
       row.className = `thumb-item ${idx === activeIdx ? 'selected' : ''}`;
+      row.dataset.idx = String(idx);
       row.innerHTML = `
         <div class="thumb-box">
           <img src="${escapeHtml(fileToSrc(it.filePath))}" loading="lazy" alt="" />
@@ -157,7 +158,9 @@ export function mountMetadataView(root) {
 
   function selectItem(idx) {
     activeIdx = idx;
-    renderList();
+    $('#m-list').querySelectorAll('.thumb-item').forEach((row) => {
+      row.classList.toggle('selected', Number(row.dataset.idx) === activeIdx);
+    });
     const it = items[idx];
     if (!it) {
       $('#m-preview').innerHTML = `<div class="preview-placeholder">左边点一张图看看<br/>或直接将图片拖到窗口</div>`;
@@ -227,13 +230,20 @@ export function mountMetadataView(root) {
     }
     $('#m-folder').value = folder;
     $('#m-status').textContent = `正在扫描 ${folder}…`;
-    const scanned = await invoke('metadata_scan_folder', {
-      folder,
-      recursive: $('#m-rec').checked,
-    });
-    items = scanned;
-    selectItem(items.length ? 0 : -1);
-    $('#m-status').textContent = `扫描完成，共读取 ${items.length} 张图片`;
+    try {
+      const scanned = await invoke('metadata_scan_folder', {
+        folder,
+        recursive: $('#m-rec').checked,
+      });
+      items = scanned;
+      activeIdx = items.length ? 0 : -1;
+      renderList();
+      selectItem(activeIdx);
+      $('#m-status').textContent = `扫描完成，共读取 ${items.length} 张图片`;
+    } catch (err) {
+      $('#m-status').textContent = `扫描失败：${err}`;
+      toast(`扫描文件夹失败：${err}`, 'error');
+    }
   }
 
   async function addFiles(paths) {
@@ -241,7 +251,7 @@ export function mountMetadataView(root) {
     for (const path of paths) {
       try {
         const info = await invoke('metadata_inspect_file', { path });
-        if (info.error && info.fileSize === 0) {
+        if (info.isDirectory) {
           const dirItems = await invoke('metadata_scan_folder', {
             folder: path,
             recursive: $('#m-rec').checked,
@@ -259,7 +269,14 @@ export function mountMetadataView(root) {
     const existing = new Set(items.map((x) => x.filePath.toLowerCase()));
     const fresh = loaded.filter((x) => !existing.has(x.filePath.toLowerCase()));
     items = [...items, ...fresh];
-    if (items.length) selectItem(activeIdx < 0 ? 0 : items.length - fresh.length);
+    renderList();
+    if (fresh.length > 0) {
+      selectItem(items.length - fresh.length);
+    } else if (loaded.length > 0) {
+      const targetKey = loaded[0].filePath.toLowerCase();
+      const foundIdx = items.findIndex((x) => x.filePath.toLowerCase() === targetKey);
+      if (foundIdx >= 0) selectItem(foundIdx);
+    }
     $('#m-status').textContent = `已加载 ${items.length} 张图片`;
   }
 
@@ -278,6 +295,8 @@ export function mountMetadataView(root) {
   };
   $('#m-clear').onclick = () => {
     items = [];
+    activeIdx = -1;
+    renderList();
     selectItem(-1);
     $('#m-status').textContent = '已清空列表';
   };
@@ -325,10 +344,11 @@ export function mountMetadataView(root) {
       const name = it.fileName.replace(/\.[^.]+$/, '');
       const wf = await invoke('batch_import_workflow_json', { jsonText: promptJson, defaultName: name });
       const batchSettings = await invoke('batch_get_settings');
+      const baseEnabled = batchSettings.hasSavedSelection
+        ? batchSettings.enabledWorkflows || []
+        : (batchSettings.workflows || []).map((w) => w.id);
       batchSettings.workflows.push(wf);
-      batchSettings.enabledWorkflows = Array.from(
-        new Set([...(batchSettings.enabledWorkflows || []), wf.id])
-      );
+      batchSettings.enabledWorkflows = Array.from(new Set([...baseEnabled, wf.id]));
       batchSettings.hasSavedSelection = true;
       await invoke('batch_save_settings', { settings: batchSettings });
       Bridge.notifyBatchReloadWorkflows();

@@ -85,7 +85,22 @@ export function formatBytes(bytes) {
   return `${(bytes / 1024 / 1024).toFixed(2)} MB`;
 }
 
+const modalCloseHooks = new Set();
+
+export function registerModalCloseHook(fn) {
+  modalCloseHooks.add(fn);
+}
+
+function runModalCloseHooks() {
+  for (const fn of modalCloseHooks) {
+    try {
+      fn();
+    } catch {}
+  }
+}
+
 export function showModal({ title, headerActionsEl, bodyEl, footerEl, width, height, flexBody = false }) {
+  runModalCloseHooks();
   const root = document.getElementById('modal-root');
   root.innerHTML = '';
   const dlg = document.createElement('div');
@@ -128,8 +143,13 @@ export function showModal({ title, headerActionsEl, bodyEl, footerEl, width, hei
 
   root.appendChild(dlg);
   root.classList.remove('hidden');
+  let downOnBackdrop = false;
+  root.onmousedown = (e) => {
+    downOnBackdrop = e.target === root;
+  };
   root.onclick = (e) => {
-    if (e.target === root) closeModal();
+    if (downOnBackdrop && e.target === root) closeModal();
+    downOnBackdrop = false;
   };
 }
 
@@ -142,6 +162,7 @@ export function showImageLightbox(src, title = '图片原图预览') {
 }
 
 export function closeModal() {
+  runModalCloseHooks();
   document.querySelectorAll('.picker-popover').forEach((el) => el.remove());
   document.querySelectorAll('.picker-trigger.open').forEach((el) => el.classList.remove('open'));
   const root = document.getElementById('modal-root');

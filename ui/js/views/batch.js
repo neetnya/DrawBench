@@ -26,6 +26,8 @@ export function mountBatchView(root) {
   let imgQueue = []; // { path, name, summary }
   let selectedImgIdx = -1;
   let queuedLoras = [];
+  let loraModalLoading = false;
+  let pendingSave = Promise.resolve();
 
   root.innerHTML = `
     <!-- 主体：左（ComfyUI+工作流+LoRA队列）| 中（文/图生图+正向队列）| 右（负向+选项+日志） -->
@@ -209,6 +211,11 @@ export function mountBatchView(root) {
       wfs.map((w) => `${w.loaderMode}|${w.loaderMode === 'UnetSplit' ? (w.clipType || '').toLowerCase() : ''}`)
     );
     const canLoraQueue = archs.size === 1;
+    if (!canLoraQueue && queuedLoras.length) {
+      queuedLoras = [];
+    }
+    const loraMultFinal = Math.max(1, queuedLoras.length);
+    $('#batch-plan-text').textContent = `预计提交 ${wfs.length * prompts.length * count * loraMultFinal * imgMult} 张`;
     $('#batch-lora-queue-pick').disabled = !canLoraQueue;
     $('#batch-lora-queue-clear').style.display = queuedLoras.length ? '' : 'none';
     $('#batch-lora-queue-pick').textContent = queuedLoras.length
@@ -249,10 +256,10 @@ export function mountBatchView(root) {
         ${activeLoras.length ? `<span class="badge badge-accent">${activeLoras.length}L</span>` : ''}
       `;
       item.querySelector('input').onchange = async (e) => {
-        const cur = new Set(getEnabledWorkflowIds());
-        if (e.target.checked) cur.add(wf.id);
-        else cur.delete(wf.id);
-        settings.enabledWorkflows = Array.from(cur);
+        const key = wf.id.toLowerCase();
+        const cur = getEnabledWorkflowIds().filter((id) => id.toLowerCase() !== key);
+        if (e.target.checked) cur.push(wf.id);
+        settings.enabledWorkflows = cur;
         settings.hasSavedSelection = true;
         queuedLoras = [];
         await saveSettings();
@@ -288,19 +295,31 @@ export function mountBatchView(root) {
 
   async function addImgPaths(paths) {
     const existing = new Set(imgQueue.map((x) => x.path.toLowerCase()));
+    let added = 0;
     for (const p of paths) {
-      if (existing.has(p.toLowerCase())) continue;
-      existing.add(p.toLowerCase());
-      const name = p.split(/[\\/]/).pop() || p;
-      let dim = '';
-      try {
-        const info = await invoke('batch_read_image_info', { path: p });
-        dim = ` (${info.width}×${info.height})`;
-      } catch {}
-      imgQueue.push({ path: p, name, summary: `${name}${dim}` });
+      let candidates = [p];
+      if (!/\.(png|jpe?g|webp|bmp|gif|tiff?)$/i.test(p)) {
+        try {
+          const scanned = await invoke('tagger_scan_images', { folder: p, recursive: true });
+          if (scanned.length) candidates = scanned;
+        } catch {}
+      }
+      for (const filePath of candidates) {
+        if (existing.has(filePath.toLowerCase())) continue;
+        try {
+          const info = await invoke('batch_read_image_info', { path: filePath });
+          const name = filePath.split(/[\\/]/).pop() || filePath;
+          existing.add(filePath.toLowerCase());
+          imgQueue.push({ path: filePath, name, summary: `${name} (${info.width}×${info.height})` });
+          added += 1;
+        } catch {}
+      }
     }
     if (imgQueue.length && selectedImgIdx < 0) selectedImgIdx = 0;
     renderImgQueue();
+    if (!added && paths.length) {
+      toast('未找到可用的图片文件', 'error');
+    }
   }
 
   async function saveSettings() {
@@ -312,14 +331,20 @@ export function mountBatchView(root) {
     if (edge > 0) settings.img2imgMaxLongEdge = edge;
     const dn = parseFloat($('#batch-i2i-denoise').value);
     if (!Number.isNaN(dn)) settings.img2imgDenoise = Math.min(1, Math.max(0, dn));
-    try {
-      settings = await invoke('batch_save_settings', { settings });
-    } catch (err) {
-      toast(`保存批量设置失败：${err}`, 'error');
-    }
+    settings.loraTriggerWords = {};
+    const p = invoke('batch_save_settings', { settings })
+      .then((saved) => {
+        settings = saved;
+      })
+      .catch((err) => {
+        toast(`保存批量设置失败：${err}`, 'error');
+      });
+    pendingSave = p;
+    await p;
   }
 
   async function loadSettings() {
+    await pendingSave;
     settings = await invoke('batch_get_settings');
     $('#batch-url').value = settings.comfyBaseUrl || 'http://127.0.0.1:8188';
     $('#batch-i2i-pixels').value = settings.img2imgMaxPixels || 2359296;
@@ -366,6 +391,8 @@ export function mountBatchView(root) {
         settings.workflows = workflows;
         settings.loraProfiles = loraProfiles;
         settings.loraCategories = loraCategories;
+        settings.loraTriggerWords = {};
+        queuedLoras = [];
         await saveSettings();
         renderWorkflowList();
         toast('工作流与全局 LoRA 配置已保存', 'ok');
@@ -375,18 +402,38 @@ export function mountBatchView(root) {
 
   // ==================== LoRA 队列选择弹窗 ====================
   async function openLoraQueueModal() {
+    if (loraModalLoading) return;
     const wfs = getSelectedWorkflows();
     if (!wfs.length) return;
-    const mode = wfs[0].loaderMode;
-    const baseUrl = $('#batch-url').value.trim() || 'http://127.0.0.1:8188';
-    const localNames = (settings.loraProfiles || []).map((p) => p.loraName).filter(Boolean);
+    loraModalLoading = true;
+    const pickBtn = $('#batch-lora-queue-pick');
+    const prevText = pickBtn.textContent;
+    pickBtn.disabled = true;
+    pickBtn.textContent = '加载中…';
     let serverNames = [];
+    const mode = wfs[0].loaderMode;
     try {
+      const baseUrl = $('#batch-url').value.trim() || 'http://127.0.0.1:8188';
       serverNames = await invoke('batch_fetch_loras', { baseUrl, mode });
-    } catch {}
+    } catch {
+    } finally {
+      loraModalLoading = false;
+      pickBtn.textContent = prevText;
+      updatePlan();
+    }
+    const localNames = (settings.loraProfiles || []).map((p) => p.loraName).filter(Boolean);
     const preferred = mode === 'Checkpoint' ? 'illustrious' : 'anima';
     const excluded = mode === 'Checkpoint' ? 'anima' : 'illustrious';
-    const merged = Array.from(new Set([...localNames, ...serverNames]));
+    const seenLower = new Set();
+    const merged = [];
+    for (const raw of [...localNames, ...serverNames]) {
+      const s = (raw || '').trim();
+      if (!s) continue;
+      const k = s.toLowerCase();
+      if (seenLower.has(k)) continue;
+      seenLower.add(k);
+      merged.push(s);
+    }
     const filteredArch = merged.filter((n) => !n.toLowerCase().includes(excluded));
     const prefMatches = filteredArch.filter((n) => n.toLowerCase().includes(preferred));
     const allNames = (prefMatches.length ? prefMatches : filteredArch).sort((a, b) =>
@@ -525,12 +572,14 @@ export function mountBatchView(root) {
   $('#batch-wf-all').onclick = async () => {
     settings.enabledWorkflows = settings.workflows.map((w) => w.id);
     settings.hasSavedSelection = true;
+    queuedLoras = [];
     await saveSettings();
     renderWorkflowList();
   };
   $('#batch-wf-none').onclick = async () => {
     settings.enabledWorkflows = [];
     settings.hasSavedSelection = true;
+    queuedLoras = [];
     await saveSettings();
     renderWorkflowList();
   };
@@ -553,10 +602,13 @@ export function mountBatchView(root) {
       .filter(Boolean);
     const wfIds = getSelectedWorkflows().map((w) => w.id);
     const seedStr = $('#batch-seed').value.trim();
-    const parsedSeed = seedStr === '' || seedStr === '-1' ? null : Number(seedStr);
-    if (parsedSeed !== null && !Number.isFinite(parsedSeed)) {
-      toast('种子必须是整数（或 -1 随机）', 'error');
-      return;
+    let parsedSeed = null;
+    if (seedStr !== '' && seedStr !== '-1') {
+      if (!/^\d+$/.test(seedStr) || Number(seedStr) > Number.MAX_SAFE_INTEGER) {
+        toast('种子必须是非负整数（或 -1 表示随机）', 'error');
+        return;
+      }
+      parsedSeed = Number(seedStr);
     }
     if (imgMode && !imgQueue.length) {
       toast('图生图模式请先添加原图', 'error');
@@ -629,8 +681,6 @@ export function mountBatchView(root) {
     else if (msg.action === 'negative-append') neg.value = neg.value.trim() ? `${neg.value.trimEnd()}, ${msg.text}` : msg.text;
     updatePlan();
   });
-
-  loadSettings();
 
   return {
     onActivated: () => loadSettings(),

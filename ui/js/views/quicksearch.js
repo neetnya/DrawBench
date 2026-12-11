@@ -71,7 +71,6 @@ export function mountQuickSearchView(root) {
 
   $('#qs-go-settings').onclick = () => Bridge.navigate('settings');
   Bridge.registerQuickSearchRefresh(() => load());
-  load();
 
   return {
     onActivated: () => load(),

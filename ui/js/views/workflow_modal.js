@@ -471,8 +471,11 @@ export function openWorkflowConfigModal({
         if (key === 'positiveTemplate') updatePromptSummary();
         if (['denoise', 'batchSize'].includes(key)) updateSamplingSummary();
       };
-      el.oninput = sync;
-      el.onchange = sync;
+      if (el.tagName === 'SELECT') {
+        el.onchange = sync;
+      } else {
+        el.oninput = sync;
+      }
     });
 
     // 挂载所有真正的 SearchPicker 下拉框
@@ -921,13 +924,36 @@ export function openWorkflowConfigModal({
         value: renameTarget,
         items: allKnownLoras(),
         placeholder: '选择或输入新的 LoRA 路径…',
-        onChange: (val) => (renameTarget = val),
+        onChange: (val) => {
+          renameTarget = val;
+          // 新增空白条目时直接填入路径，避免忘记点「改名并同步工作流」导致保存时丢失
+          if (!(p.loraName || '').trim() && (val || '').trim()) {
+            const trimmed = val.trim();
+            const dup = draftProfiles.some(
+              (other, i) => i !== selectedLoraIdx && (other.loraName || '').trim().toLowerCase() === trimmed.toLowerCase()
+            );
+            if (dup) {
+              toast('全局 LoRA 库中已存在相同路径，请直接编辑原有条目', 'error');
+              return;
+            }
+            p.loraName = trimmed;
+            renderGlList();
+            renderGlEditor();
+          }
+        },
       })
     );
 
     ed.querySelector('#gl-rename-btn').onclick = () => {
       const next = (renameTarget || '').trim();
       if (!next) return;
+      const dup = draftProfiles.some(
+        (other, i) => i !== selectedLoraIdx && (other.loraName || '').trim().toLowerCase() === next.toLowerCase()
+      );
+      if (dup) {
+        toast('目标路径已存在于全局 LoRA 库中，请先合并或删除重复条目', 'error');
+        return;
+      }
       const old = (p.loraName || '').trim();
       p.loraName = next;
       if (old) {
@@ -1018,18 +1044,31 @@ export function openWorkflowConfigModal({
     syncBtn.textContent = '同步中…';
     try {
       const resp = await invoke('batch_fetch_object_info', { baseUrl });
-      catalog = resp.catalog || FALLBACK_CATALOG;
-      onCatalogUpdated?.(catalog);
+      if (!wrap.isConnected) return;
       syncBtn.title = resp.message || '';
-      if (activeTab === 'workflows') renderWfEditor();
-      else renderGlEditor();
+      if (resp.ok && resp.catalog) {
+        catalog = resp.catalog;
+        onCatalogUpdated?.(catalog);
+        const ae = document.activeElement;
+        const editing =
+          !manual &&
+          (document.querySelector('.picker-popover') ||
+            (ae && wrap.contains(ae) && ['INPUT', 'TEXTAREA', 'SELECT'].includes(ae.tagName)));
+        if (!editing) {
+          if (activeTab === 'workflows') renderWfEditor();
+          else renderGlEditor();
+        }
+      }
       if (manual) toast(resp.message || '已刷新 ComfyUI 模型列表', resp.ok ? 'ok' : 'error');
     } catch (err) {
+      if (!wrap.isConnected) return;
       syncBtn.title = `未连接 ComfyUI：${err}`;
       if (manual) toast(`未连接 ComfyUI：${err}`, 'error');
     } finally {
-      syncBtn.disabled = false;
-      syncBtn.textContent = '刷新 ComfyUI 模型列表';
+      if (wrap.isConnected) {
+        syncBtn.disabled = false;
+        syncBtn.textContent = '刷新 ComfyUI 模型列表';
+      }
     }
   }
 

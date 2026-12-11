@@ -17,6 +17,13 @@ export function mountTaggerView(root) {
   let activeIdx = -1;
   let running = false;
   let paused = false;
+  let outputReqId = 0;
+  let previewPath = '';
+
+  function currentFormatKey() {
+    const o = readOptions();
+    return `${$('#t-model').value || ''}|${o.replaceUnderscore}|${o.trailingComma}|${o.sortByScore}|${o.escapeParens}`;
+  }
 
   root.innerHTML = `
     <!-- 顶部工具条：操作按钮 + 模型选择 -->
@@ -206,11 +213,48 @@ export function mountTaggerView(root) {
     }
   }
 
+  function updateQueueStat() {
+    const done = queue.filter((x) => x.state === 'done').length;
+    $('#t-q-stat').textContent = `共 ${queue.length} 张 · 已完成 ${done} 张`;
+  }
+
+  function applyRowState(row, it, idx) {
+    const stateColor =
+      it.state === 'done'
+        ? 'var(--ok)'
+        : it.state === 'failed'
+        ? 'var(--danger)'
+        : it.state === 'running'
+        ? 'var(--accent)'
+        : 'var(--muted)';
+    const stateLabel =
+      it.state === 'done'
+        ? `${it.tagCount} 词`
+        : it.state === 'failed'
+        ? '失败'
+        : it.state === 'running'
+        ? '推理中'
+        : '待处理';
+
+    row.classList.toggle('selected', idx === activeIdx);
+    const subEl = row.querySelector('[data-role="sub"]');
+    if (subEl) subEl.textContent = it.rawTags ? it.rawTags.slice(0, 50) : it.error || '';
+    const stEl = row.querySelector('[data-role="state"]');
+    if (stEl) {
+      stEl.textContent = stateLabel;
+      stEl.style.color = stateColor;
+    }
+    const msEl = row.querySelector('[data-role="ms"]');
+    if (msEl) {
+      msEl.textContent = it.elapsedMs > 0 ? `${it.elapsedMs}ms` : '';
+      msEl.style.display = it.elapsedMs > 0 ? '' : 'none';
+    }
+  }
+
   function renderQueue() {
     const host = $('#t-list');
     host.innerHTML = '';
-    const done = queue.filter((x) => x.state === 'done').length;
-    $('#t-q-stat').textContent = `共 ${queue.length} 张 · 已完成 ${done} 张`;
+    updateQueueStat();
 
     if (!queue.length) {
       host.innerHTML = `<div class="preview-placeholder">把图片文件夹拖到这里<br/>或点击上方「选择目录 / 添加图片」</div>`;
@@ -218,49 +262,45 @@ export function mountTaggerView(root) {
     }
 
     queue.forEach((it, idx) => {
-      const stateColor =
-        it.state === 'done'
-          ? 'var(--ok)'
-          : it.state === 'failed'
-          ? 'var(--danger)'
-          : it.state === 'running'
-          ? 'var(--accent)'
-          : 'var(--muted)';
-      const stateLabel =
-        it.state === 'done'
-          ? `${it.tagCount} 词`
-          : it.state === 'failed'
-          ? '失败'
-          : it.state === 'running'
-          ? '推理中'
-          : '待处理';
-
       const row = document.createElement('div');
-      row.className = `thumb-item ${idx === activeIdx ? 'selected' : ''}`;
+      row.className = 'thumb-item';
+      row.dataset.idx = String(idx);
       row.innerHTML = `
         <div class="thumb-box sm">
           <img src="${escapeHtml(fileToSrc(it.path))}" loading="lazy" alt="" />
         </div>
         <div class="col grow" style="gap: 2px; min-width: 0;">
           <div style="font-size: 12.5px; font-weight: 600; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${escapeHtml(it.name)}</div>
-          <div class="sub-text" style="font-size: 11px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">
-            ${escapeHtml(it.rawTags ? it.rawTags.slice(0, 50) : it.error || '')}
-          </div>
+          <div data-role="sub" class="sub-text" style="font-size: 11px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;"></div>
         </div>
         <div style="text-align:right; flex-shrink:0;">
-          <div style="font-size: 11.5px; font-weight: 600; color: ${stateColor};">${escapeHtml(stateLabel)}</div>
-          ${it.elapsedMs > 0 ? `<div class="sub-text" style="font-size: 10.5px;">${it.elapsedMs}ms</div>` : ''}
+          <div data-role="state" style="font-size: 11.5px; font-weight: 600;"></div>
+          <div data-role="ms" class="sub-text" style="font-size: 10.5px;"></div>
         </div>
       `;
+      applyRowState(row, it, idx);
       row.onclick = () => selectItem(idx);
       host.appendChild(row);
     });
   }
 
+  function updateQueueRow(idx) {
+    updateQueueStat();
+    const row = $('#t-list').children[idx];
+    const it = queue[idx];
+    if (row && it && row.dataset.idx === String(idx)) {
+      applyRowState(row, it, idx);
+    } else {
+      renderQueue();
+    }
+  }
+
   async function refreshActiveOutput() {
+    const reqId = ++outputReqId;
     const it = queue[activeIdx];
     const ratingBadge = $('#t-rating-badge');
     if (!it) {
+      previewPath = '';
       $('#t-sel-name').textContent = '预览';
       $('#t-sel-meta').textContent = '点击图片可放大';
       $('#t-preview').innerHTML = `<div class="preview-placeholder">选中队列里的图片即可预览</div>`;
@@ -282,18 +322,28 @@ export function mountTaggerView(root) {
       ratingBadge.style.display = 'none';
     }
 
-    const src = fileToSrc(it.path);
-    $('#t-preview').innerHTML = `<img src="${escapeHtml(src)}" alt="预览" title="点击放大查看" />`;
-    const imgEl = $('#t-preview img');
-    if (imgEl) imgEl.onclick = () => showImageLightbox(src, it.name);
+    if (previewPath !== it.path) {
+      previewPath = it.path;
+      const src = fileToSrc(it.path);
+      $('#t-preview').innerHTML = `<img src="${escapeHtml(src)}" alt="预览" title="点击放大查看" />`;
+      const imgEl = $('#t-preview img');
+      if (imgEl) imgEl.onclick = () => showImageLightbox(src, it.name);
+    }
 
     if (it.rawTags) {
+      const fmtKey = currentFormatKey();
+      if (it.copyText && it.copyTextFormatKey === fmtKey) {
+        $('#t-output').value = it.copyText;
+        return;
+      }
       const formatted = await invoke('tagger_format_stored_tags', {
         storedText: it.rawTags,
         modelName: $('#t-model').value || null,
         options: readOptions(),
       });
+      if (reqId !== outputReqId || queue[activeIdx] !== it) return;
       it.copyText = formatted;
+      it.copyTextFormatKey = fmtKey;
       $('#t-output').value = formatted;
     } else {
       $('#t-output').value = it.error ? `[失败] ${it.error}` : '';
@@ -301,8 +351,15 @@ export function mountTaggerView(root) {
   }
 
   function selectItem(idx) {
+    const prevIdx = activeIdx;
     activeIdx = idx;
-    renderQueue();
+    const host = $('#t-list');
+    if (prevIdx >= 0 && host.children[prevIdx]) {
+      host.children[prevIdx].classList.remove('selected');
+    }
+    if (activeIdx >= 0 && host.children[activeIdx]) {
+      host.children[activeIdx].classList.add('selected');
+    }
     refreshActiveOutput();
   }
 
@@ -472,15 +529,23 @@ export function mountTaggerView(root) {
     $(id).onchange = saveSettings;
   }
 
+  $('#t-model').onchange = () => {
+    saveSettings();
+    refreshActiveOutput();
+  };
+  $('#t-rec').onchange = () => saveSettings();
   $('#t-refresh-models').onclick = refreshModels;
   $('#t-import-model').onclick = async () => {
     const guessed = await invoke('tagger_guess_model_sources');
-    let dir = guessed[0] || null;
-    if (!dir) {
-      dir = await openDialog({ directory: true, multiple: false, title: '选择包含 WD14 .onnx 与 .csv 的目录' });
-    }
+    const dir = await openDialog({
+      directory: true,
+      multiple: false,
+      defaultPath: guessed[0] || undefined,
+      title: '选择包含 WD14 .onnx 与 .csv 的目录',
+    });
     if (!dir) return;
     try {
+      toast('正在复制模型文件，请稍候…');
       const count = await invoke('tagger_import_models_from', { sourceDir: dir });
       await refreshModels();
       toast(`已复制 ${count} 个模型到 models/ 目录`, 'ok');
@@ -512,7 +577,10 @@ export function mountTaggerView(root) {
     toast(`扫描到 ${scanned.length} 张，新增 ${n} 张`, 'ok');
   };
 
-  $('#t-load-hist').onclick = () => loadHistory(false);
+  $('#t-load-hist').onclick = () => {
+    if (running) return;
+    loadHistory(false);
+  };
 
   $('#t-clear-hist').onclick = async () => {
     if (running) return;
@@ -532,7 +600,9 @@ export function mountTaggerView(root) {
   $('#t-clear-q').onclick = () => {
     if (running) return;
     queue = [];
-    selectItem(-1);
+    activeIdx = -1;
+    renderQueue();
+    refreshActiveOutput();
   };
 
   for (const id of ['#t-opt-us', '#t-opt-esc', '#t-opt-comma', '#t-opt-sort', '#t-opt-rating']) {
@@ -588,23 +658,34 @@ export function mountTaggerView(root) {
     try {
       await invoke('tagger_remove_history', { path: removed.path });
     } catch {}
-    selectItem(Math.min(activeIdx, queue.length - 1));
+    activeIdx = Math.min(activeIdx, queue.length - 1);
+    renderQueue();
+    refreshActiveOutput();
   };
 
   listen('tagger:item', (e) => {
     const u = e.payload;
-    const item = queue.find((x) => x.path.toLowerCase() === u.path.toLowerCase());
+    const idx = queue.findIndex((x) => x.path.toLowerCase() === u.path.toLowerCase());
+    const item = idx >= 0 ? queue[idx] : null;
     if (item) {
       item.state = u.state;
       if (u.state === 'done') {
         item.tagCount = u.tagCount;
         item.rawTags = u.tags;
         item.copyText = u.copyText;
+        item.copyTextFormatKey = currentFormatKey();
         item.rating = u.rating;
         item.ratingScore = u.ratingScore;
         item.elapsedMs = u.elapsedMs;
         item.error = null;
       } else if (u.state === 'failed') {
+        item.tagCount = 0;
+        item.rawTags = '';
+        item.copyText = '';
+        item.copyTextFormatKey = '';
+        item.rating = '';
+        item.ratingScore = 0;
+        item.elapsedMs = 0;
         item.error = u.error;
       }
     }
@@ -612,8 +693,8 @@ export function mountTaggerView(root) {
     $('#t-prog-bar').style.width = `${pct.toFixed(1)}%`;
     $('#t-prog-text').textContent = `${u.doneCount} / ${u.totalCount}`;
     $('#t-status').textContent = u.state === 'running' ? `正在处理：${item?.name || ''}` : `进度 ${u.doneCount}/${u.totalCount}`;
-    renderQueue();
-    if (queue[activeIdx]?.path?.toLowerCase() === u.path.toLowerCase()) {
+    if (idx >= 0) updateQueueRow(idx);
+    if (idx >= 0 && idx === activeIdx) {
       refreshActiveOutput();
     }
   });

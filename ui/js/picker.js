@@ -1,4 +1,4 @@
-import { escapeHtml } from './api.js';
+import { escapeHtml, registerModalCloseHook } from './api.js';
 
 let activePopover = null;
 
@@ -7,6 +7,8 @@ export function closeActivePicker() {
   activePopover.cleanup();
   activePopover = null;
 }
+
+registerModalCloseHook(closeActivePicker);
 
 /**
  * 通用可搜索下拉框 / LoraPicker 组件（挂载到 document.body 避免被弹窗裁剪）。
@@ -151,6 +153,22 @@ export function createSearchPicker(opts) {
       countEl.textContent = `共 ${filtered.length} / ${normalizedItems.length} 项`;
       listEl.innerHTML = '';
 
+      for (const it of filtered) {
+        const opt = document.createElement('div');
+        const isSel = it.value.toLowerCase() === currentValue.toLowerCase();
+        opt.className = `picker-opt ${isSel ? 'selected' : ''}`;
+        opt.title = it.value;
+        opt.innerHTML = `
+          <div class="picker-opt-main">
+            <span class="picker-opt-label">${escapeHtml(it.label)}</span>
+            ${it.category ? `<span class="badge">${escapeHtml(it.category)}</span>` : ''}
+          </div>
+          ${it.sub ? `<div class="picker-opt-sub">${escapeHtml(it.sub)}</div>` : ''}
+        `;
+        opt.onclick = () => selectVal(it.value);
+        listEl.appendChild(opt);
+      }
+
       if (allowCustom && rawQuery && !filtered.some((x) => x.value.toLowerCase() === rawQuery.toLowerCase())) {
         const customBtn = document.createElement('div');
         customBtn.className = 'picker-opt custom';
@@ -168,23 +186,6 @@ export function createSearchPicker(opts) {
           ? '没有匹配项（回车可直接使用输入内容）'
           : '暂无候选（可同步 ComfyUI 模型列表，或直接输入后回车）';
         listEl.appendChild(empty);
-        return;
-      }
-
-      for (const it of filtered) {
-        const opt = document.createElement('div');
-        const isSel = it.value.toLowerCase() === currentValue.toLowerCase();
-        opt.className = `picker-opt ${isSel ? 'selected' : ''}`;
-        opt.title = it.value;
-        opt.innerHTML = `
-          <div class="picker-opt-main">
-            <span class="picker-opt-label">${escapeHtml(it.label)}</span>
-            ${it.category ? `<span class="badge">${escapeHtml(it.category)}</span>` : ''}
-          </div>
-          ${it.sub ? `<div class="picker-opt-sub">${escapeHtml(it.sub)}</div>` : ''}
-        `;
-        opt.onclick = () => selectVal(it.value);
-        listEl.appendChild(opt);
       }
     }
 
@@ -195,7 +196,8 @@ export function createSearchPicker(opts) {
         closeActivePicker();
       } else if (e.key === 'Enter') {
         e.preventDefault();
-        const firstOpt = listEl.querySelector('.picker-opt');
+        const firstOpt =
+          listEl.querySelector('.picker-opt:not(.custom)') || listEl.querySelector('.picker-opt');
         if (firstOpt) firstOpt.click();
         else if (allowCustom && searchInput.value.trim()) selectVal(searchInput.value.trim());
       }
@@ -211,8 +213,14 @@ export function createSearchPicker(opts) {
         closeActivePicker();
       }
     };
+    const onScroll = (e) => {
+      if (!pop.contains(e.target)) {
+        closeActivePicker();
+      }
+    };
     const onResize = () => closeActivePicker();
     document.addEventListener('mousedown', onDocMouseDown, true);
+    document.addEventListener('scroll', onScroll, true);
     window.addEventListener('resize', onResize);
 
     activePopover = {
@@ -221,6 +229,7 @@ export function createSearchPicker(opts) {
         btn.classList.remove('open');
         pop.remove();
         document.removeEventListener('mousedown', onDocMouseDown, true);
+        document.removeEventListener('scroll', onScroll, true);
         window.removeEventListener('resize', onResize);
       },
     };

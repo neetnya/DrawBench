@@ -326,6 +326,9 @@ export function mountGachaView(root) {
     }
     opts.presets = opts.presets.filter((x) => x.id !== id);
     opts.selectedPresetId = opts.presets[0]?.id || null;
+    if (opts.presets[0]?.options) {
+      applyCoreToUi(opts.presets[0].options);
+    }
     await saveSettings();
     renderPresets();
     toast('已删除预设');
