@@ -1,5 +1,6 @@
 import {
   closeModal,
+  copyText,
   escapeHtml,
   fileToSrc,
   invoke,
@@ -10,34 +11,53 @@ import {
   toast,
 } from '../api.js';
 
+function normalizeTagKey(raw) {
+  const s = String(raw || '')
+    .trim()
+    .replace(/\\\(/g, '(')
+    .replace(/\\\)/g, ')')
+    .toLowerCase();
+  if (!s) return '';
+  return s.startsWith('score_') ? s : s.replace(/_/g, ' ');
+}
+
 function parsePrefixTokens(prefixStr) {
   const seen = new Set();
   const out = [];
-  for (const part of String(prefixStr || '').split(',')) {
+  for (const part of String(prefixStr || '').split(/[,，\r\n]+/)) {
     const t = part.trim();
     if (!t) continue;
-    const key = t.toLowerCase();
-    if (seen.has(key)) continue;
+    const key = normalizeTagKey(t);
+    if (!key || seen.has(key)) continue;
     seen.add(key);
     out.push(t);
   }
   return out;
 }
 
+function parsePastedTagKeys(text) {
+  const keys = new Set();
+  for (const part of String(text || '').split(/[,，\r\n]+/)) {
+    const key = normalizeTagKey(part);
+    if (key) keys.add(key);
+  }
+  return keys;
+}
+
 function buildFinalTags(rawTags, removedSet, prefixTokens) {
   const seen = new Set();
   const out = [];
   for (const p of prefixTokens) {
-    const key = p.toLowerCase();
-    if (seen.has(key)) continue;
+    const key = normalizeTagKey(p);
+    if (!key || seen.has(key)) continue;
     seen.add(key);
     out.push(p);
   }
   for (const raw of rawTags || []) {
     const t = String(raw || '').trim();
     if (!t) continue;
-    const key = t.toLowerCase();
-    if (removedSet.has(key)) continue;
+    const key = normalizeTagKey(t);
+    if (!key || removedSet.has(key)) continue;
     if (seen.has(key)) continue;
     seen.add(key);
     out.push(t);
@@ -52,7 +72,8 @@ export function openLoraTaggerModal(getContext) {
   let folderPath = '';
   let items = []; // { path, fileName, hasTxt, tags: string[], state, elapsedMs, error }
   let activeIdx = -1;
-  let removedSet = new Set(); // lowercase tag keys
+  let removedSet = new Set(); // normalized lowercase tag keys
+  let viewMode = 'text'; // 'text' | 'chips'
   let filterMode = 'all'; // 'all' | 'kept' | 'removed'
   let searchQuery = '';
   let running = false;
@@ -77,7 +98,7 @@ export function openLoraTaggerModal(getContext) {
 
     <!-- 进度条 -->
     <div class="row" style="gap: 10px;">
-      <span id="lt-status" class="sub-text" style="min-width: 180px; max-width: 360px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">
+      <span id="lt-status" class="sub-text" style="min-width: 180px; max-width: 380px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">
         请选择一个 LoRA 训练集文件夹
       </span>
       <div class="progress-track grow"><div id="lt-prog-bar" class="progress-fill"></div></div>
@@ -97,23 +118,60 @@ export function openLoraTaggerModal(getContext) {
       </div>
     </div>
 
-    <!-- 主工作区：左去重 Tag 表 | 右图片列表与最终 .txt 预览 -->
+    <!-- 主工作区：左去重 Tag 批量编辑 | 右图片列表与最终 .txt 预览 -->
     <div style="display:grid; grid-template-columns: 1.15fr 1fr; gap: 10px; flex: 1; min-height: 0;">
-      <!-- 左：汇总去重 Tag 表 -->
+      <!-- 左：去重标签管理（文本模式 / 卡片模式） -->
       <div class="card" style="min-height: 0;">
         <div class="card-head" style="gap: 6px; flex-wrap: wrap;">
-          <span class="card-title">汇总标签（点击删除 / 恢复）</span>
-          <span id="lt-tag-stat" class="sub-text">0 个标签</span>
+          <div class="row" style="gap: 8px; align-items: center;">
+            <span class="card-title">去重汇总标签</span>
+            <span id="lt-tag-stat" class="sub-text">0 个标签</span>
+          </div>
+          <div class="row" style="gap: 4px;">
+            <button id="lt-mode-text" class="btn btn-sm btn-primary">文本模式</button>
+            <button id="lt-mode-chips" class="btn btn-sm">卡片模式</button>
+          </div>
         </div>
-        <div class="row" style="padding: 6px 10px; gap: 6px; border-bottom: 1px solid var(--line-soft);">
-          <input id="lt-tag-search" type="text" class="grow" placeholder="筛选标签…" style="padding: 4px 8px; font-size: 12px;" />
-          <button id="lt-f-all" class="btn btn-sm btn-primary">全部</button>
-          <button id="lt-f-kept" class="btn btn-sm">保留</button>
-          <button id="lt-f-removed" class="btn btn-sm">已删</button>
-          <button id="lt-restore-all" class="btn btn-sm">全部恢复</button>
+
+        <!-- 文本模式：复制去重串 -> 外部工具删词 -> 粘贴回来应用 -->
+        <div id="lt-pane-text" class="card-body col" style="padding: 8px 10px; gap: 8px; min-height: 0;">
+          <div class="row" style="gap: 6px; flex-wrap: wrap; align-items: center;">
+            <button id="lt-copy-all" class="btn btn-sm">复制去重串</button>
+            <button id="lt-apply-text" class="btn btn-sm btn-primary">应用删词（仅保留框内）</button>
+            <button id="lt-restore-text" class="btn btn-sm">重置恢复</button>
+            <span id="lt-text-diff" class="sub-text grow" style="text-align: right; font-size: 11px;"></span>
+          </div>
+          <textarea
+            id="lt-tag-textarea"
+            class="grow mono"
+            style="min-height: 180px; line-height: 1.5;"
+            placeholder="选择文件夹或反推后，这里会显示当前文件夹全部去重标签（逗号分隔）。&#10;点「复制去重串」→ 去外部工具删完不需要的词 → 粘贴回这里 → 点「应用删词」，未出现在框内的标签将从全部图片中删除。"
+          ></textarea>
+          <div class="col" style="gap: 4px; flex-shrink: 0;">
+            <div class="row" style="justify-content: space-between;">
+              <span id="lt-removed-label" class="sub-text" style="font-size: 11.5px;">本次已删标签（0 个）</span>
+              <span class="sub-text" style="font-size: 11px;">兼容括号转义、下划线及中英文逗号</span>
+            </div>
+            <div
+              id="lt-removed-preview"
+              class="mono sub-text scroll-stable"
+              style="max-height: 58px; padding: 6px 8px; border: 1px solid var(--line-soft); border-radius: 6px; font-size: 11.5px; background: var(--bg-soft, transparent);"
+            >（暂无已删标签）</div>
+          </div>
         </div>
-        <div id="lt-tag-cloud" class="card-body scroll-stable" style="padding: 10px; display:flex; flex-wrap:wrap; align-content:flex-start; gap: 6px;">
-          <div class="preview-placeholder" style="width:100%;">选择文件夹后可载入已有 .txt，或点击「开始反推」生成汇总标签表</div>
+
+        <!-- 卡片模式：按频次单点删除/恢复 -->
+        <div id="lt-pane-chips" class="col grow" style="display: none; min-height: 0;">
+          <div class="row" style="padding: 6px 10px; gap: 6px; border-bottom: 1px solid var(--line-soft);">
+            <input id="lt-tag-search" type="text" class="grow" placeholder="筛选标签…" style="padding: 4px 8px; font-size: 12px;" />
+            <button id="lt-f-all" class="btn btn-sm btn-primary">全部</button>
+            <button id="lt-f-kept" class="btn btn-sm">保留</button>
+            <button id="lt-f-removed" class="btn btn-sm">已删</button>
+            <button id="lt-restore-all" class="btn btn-sm">全部恢复</button>
+          </div>
+          <div id="lt-tag-cloud" class="card-body scroll-stable" style="padding: 10px; display:flex; flex-wrap:wrap; align-content:flex-start; gap: 6px;">
+            <div class="preview-placeholder" style="width:100%;">选择文件夹后可载入已有 .txt，或点击「开始反推」生成汇总标签表</div>
+          </div>
         </div>
       </div>
 
@@ -156,15 +214,14 @@ export function openLoraTaggerModal(getContext) {
   const $ = (sel) => bodyEl.querySelector(sel) || footerEl.querySelector(sel);
 
   function aggregateTags() {
-    // key(lowercase) -> { display, count }
     const map = new Map();
     for (const it of items) {
       const seenInImg = new Set();
       for (const raw of it.tags) {
         const t = String(raw || '').trim();
         if (!t) continue;
-        const key = t.toLowerCase();
-        if (seenInImg.has(key)) continue;
+        const key = normalizeTagKey(t);
+        if (!key || seenInImg.has(key)) continue;
         seenInImg.add(key);
         const ex = map.get(key);
         if (ex) {
@@ -179,17 +236,60 @@ export function openLoraTaggerModal(getContext) {
     );
   }
 
+  function syncModeTabs() {
+    $('#lt-mode-text').classList.toggle('btn-primary', viewMode === 'text');
+    $('#lt-mode-chips').classList.toggle('btn-primary', viewMode === 'chips');
+    $('#lt-pane-text').style.display = viewMode === 'text' ? 'flex' : 'none';
+    $('#lt-pane-chips').style.display = viewMode === 'chips' ? 'flex' : 'none';
+  }
+
   function syncFilterButtons() {
     $('#lt-f-all').classList.toggle('btn-primary', filterMode === 'all');
     $('#lt-f-kept').classList.toggle('btn-primary', filterMode === 'kept');
     $('#lt-f-removed').classList.toggle('btn-primary', filterMode === 'removed');
   }
 
-  function renderTagCloud() {
+  function updateTextDiffHint() {
+    const allTags = aggregateTags();
+    const diffEl = $('#lt-text-diff');
+    if (!allTags.length) {
+      diffEl.textContent = '';
+      return;
+    }
+    const pastedKeys = parsePastedTagKeys($('#lt-tag-textarea').value);
+    let willRemove = 0;
+    for (const t of allTags) {
+      if (!pastedKeys.has(t.key)) willRemove += 1;
+    }
+    if (willRemove === removedSet.size) {
+      diffEl.textContent = willRemove > 0 ? `已应用删词：${willRemove} 个` : '与原去重表一致';
+      diffEl.style.color = '';
+    } else {
+      diffEl.textContent = `待应用：将删 ${willRemove} 个（点击「应用删词」生效）`;
+      diffEl.style.color = 'var(--accent-deep)';
+    }
+  }
+
+  function renderTextPane(allTags, syncTextarea = true) {
+    const kept = allTags.filter((t) => !removedSet.has(t.key));
+    const removed = allTags.filter((t) => removedSet.has(t.key));
+    if (syncTextarea) {
+      $('#lt-tag-textarea').value = kept.map((t) => t.display).join(', ');
+    }
+    $('#lt-removed-label').textContent = `本次已删标签（${removed.length} 个）`;
+    $('#lt-removed-preview').textContent = removed.length
+      ? removed.map((t) => t.display).join(', ')
+      : '（暂无已删标签）';
+    updateTextDiffHint();
+  }
+
+  function renderTagPanels(syncTextarea = true) {
     const allTags = aggregateTags();
     const totalUnique = allTags.length;
     const removedCount = allTags.filter((t) => removedSet.has(t.key)).length;
     $('#lt-tag-stat').textContent = `共 ${totalUnique} 个 · 已删 ${removedCount} 个`;
+
+    renderTextPane(allTags, syncTextarea);
 
     const host = $('#lt-tag-cloud');
     host.innerHTML = '';
@@ -233,7 +333,7 @@ export function openLoraTaggerModal(getContext) {
         } else {
           removedSet.add(tag.key);
         }
-        renderTagCloud();
+        renderTagPanels(true);
         renderImageList();
         renderActivePreview();
       };
@@ -241,6 +341,26 @@ export function openLoraTaggerModal(getContext) {
     }
     host.appendChild(frag);
     updateFooter();
+  }
+
+  function applyTextareaDeletions() {
+    if (running) return;
+    const allTags = aggregateTags();
+    if (!allTags.length) {
+      toast('当前没有可处理的去重标签', 'error');
+      return;
+    }
+    const keptKeys = parsePastedTagKeys($('#lt-tag-textarea').value);
+    removedSet.clear();
+    for (const t of allTags) {
+      if (!keptKeys.has(t.key)) {
+        removedSet.add(t.key);
+      }
+    }
+    renderTagPanels(true);
+    renderImageList();
+    renderActivePreview();
+    toast(`已标记删除 ${removedSet.size} 个标签（保留 ${allTags.length - removedSet.size} 个）`, 'ok');
   }
 
   function renderActivePreview() {
@@ -331,6 +451,9 @@ export function openLoraTaggerModal(getContext) {
     $('#lt-run').disabled = running || !items.length;
     $('#lt-stop').disabled = !running;
     $('#lt-pick-dir').disabled = running;
+    $('#lt-apply-text').disabled = running || !items.length;
+    $('#lt-copy-all').disabled = !items.length;
+    $('#lt-restore-text').disabled = running || !removedSet.size;
     if (items.length) {
       const skipNote = skipped > 0 ? `（跳过 ${skipped} 张未打标/失败）` : '';
       $('#lt-footer-note').textContent = `将覆盖写入 ${ready.length} 个 .txt${skipNote} · 已删 ${removedSet.size} 个标签`;
@@ -367,9 +490,9 @@ export function openLoraTaggerModal(getContext) {
       $('#lt-prog-bar').style.width = '0%';
       $('#lt-prog-text').textContent = `0 / ${items.length}`;
       $('#lt-status').textContent = items.length
-        ? `已载入 ${items.length} 张图，点击「开始反推」或直接编辑已有标签`
+        ? `已载入 ${items.length} 张图，可复制去重串处理，或点击「开始反推」`
         : '该文件夹下没有支持的图片文件';
-      renderTagCloud();
+      renderTagPanels(true);
       renderImageList();
       renderActivePreview();
     } catch (err) {
@@ -412,7 +535,7 @@ export function openLoraTaggerModal(getContext) {
       toast(String(err), 'error');
     } finally {
       running = false;
-      renderTagCloud();
+      renderTagPanels(true);
       renderImageList();
       renderActivePreview();
       updateFooter();
@@ -443,7 +566,7 @@ export function openLoraTaggerModal(getContext) {
         removedSet.clear();
         $('#lt-prefix').value = '';
       }
-      renderTagCloud();
+      renderTagPanels(true);
       renderImageList();
       renderActivePreview();
       const skipMsg = skipped > 0 ? `，跳过 ${skipped} 张未打标/失败` : '';
@@ -472,35 +595,61 @@ export function openLoraTaggerModal(getContext) {
   $('#lt-commit').onclick = commitCaptions;
   $('#lt-cancel-btn').onclick = closeModal;
 
+  $('#lt-mode-text').onclick = () => {
+    viewMode = 'text';
+    syncModeTabs();
+  };
+  $('#lt-mode-chips').onclick = () => {
+    viewMode = 'chips';
+    syncModeTabs();
+  };
+
+  $('#lt-copy-all').onclick = async () => {
+    const txt = $('#lt-tag-textarea').value.trim();
+    if (!txt) {
+      toast('当前没有可复制的标签', 'error');
+      return;
+    }
+    await copyText(txt);
+    const count = parsePastedTagKeys(txt).size;
+    toast(`已复制 ${count} 个去重标签`, 'ok');
+  };
+  $('#lt-apply-text').onclick = applyTextareaDeletions;
+  $('#lt-tag-textarea').oninput = updateTextDiffHint;
+
+  const restoreAllRemoved = () => {
+    if (running || !removedSet.size) return;
+    removedSet.clear();
+    renderTagPanels(true);
+    renderImageList();
+    renderActivePreview();
+    toast('已恢复全部标签', 'ok');
+  };
+  $('#lt-restore-text').onclick = restoreAllRemoved;
+  $('#lt-restore-all').onclick = restoreAllRemoved;
+
   $('#lt-prefix').oninput = () => {
     renderImageList();
     renderActivePreview();
   };
   $('#lt-tag-search').oninput = (e) => {
     searchQuery = e.target.value || '';
-    renderTagCloud();
+    renderTagPanels(false);
   };
   $('#lt-f-all').onclick = () => {
     filterMode = 'all';
     syncFilterButtons();
-    renderTagCloud();
+    renderTagPanels(false);
   };
   $('#lt-f-kept').onclick = () => {
     filterMode = 'kept';
     syncFilterButtons();
-    renderTagCloud();
+    renderTagPanels(false);
   };
   $('#lt-f-removed').onclick = () => {
     filterMode = 'removed';
     syncFilterButtons();
-    renderTagCloud();
-  };
-  $('#lt-restore-all').onclick = () => {
-    if (running || !removedSet.size) return;
-    removedSet.clear();
-    renderTagCloud();
-    renderImageList();
-    renderActivePreview();
+    renderTagPanels(false);
   };
 
   listen('tagger:lora-item', (e) => {
@@ -530,7 +679,7 @@ export function openLoraTaggerModal(getContext) {
         ? `正在反推：${idx >= 0 ? items[idx].fileName : ''}`
         : `进度 ${u.doneCount} / ${u.totalCount}`;
     if (u.state === 'done' || u.state === 'failed') {
-      renderTagCloud();
+      renderTagPanels(true);
       renderImageList();
       if (idx === activeIdx) renderActivePreview();
     } else {
