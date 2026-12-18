@@ -38,9 +38,6 @@ fn default_clip_type() -> String {
 fn default_dim() -> i32 {
     1024
 }
-fn default_one_i32() -> i32 {
-    1
-}
 fn default_steps() -> i32 {
     20
 }
@@ -134,8 +131,6 @@ pub struct WorkflowApiConfig {
     pub width: i32,
     #[serde(default = "default_dim")]
     pub height: i32,
-    #[serde(default = "default_one_i32")]
-    pub batch_size: i32,
     #[serde(default = "default_steps")]
     pub steps: i32,
     #[serde(default = "default_cfg")]
@@ -172,7 +167,6 @@ impl Default for WorkflowApiConfig {
             vae_name: String::new(),
             width: 1024,
             height: 1024,
-            batch_size: 1,
             steps: 20,
             cfg: 5.0,
             sampler_name: default_sampler(),

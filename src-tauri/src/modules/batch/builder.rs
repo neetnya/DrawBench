@@ -219,19 +219,7 @@ pub fn build_workflow_json(
                 "_meta": { "title": "原图编码" }
             }),
         );
-        let repeat_id = alloc_id();
-        root.insert(
-            repeat_id.clone(),
-            json!({
-                "class_type": "RepeatLatentBatch",
-                "inputs": {
-                    "samples": [encode_id, 0],
-                    "amount": config.batch_size.max(1)
-                },
-                "_meta": { "title": "复制Latent批次" }
-            }),
-        );
-        repeat_id
+        encode_id
     } else {
         let lid = alloc_id();
         root.insert(
@@ -241,7 +229,7 @@ pub fn build_workflow_json(
                 "inputs": {
                     "width": config.width.max(64),
                     "height": config.height.max(64),
-                    "batch_size": config.batch_size.max(1)
+                    "batch_size": 1
                 },
                 "_meta": { "title": "空Latent图像" }
             }),
@@ -479,7 +467,6 @@ pub fn import_from_json(json_text: &str, default_name: &str) -> Result<WorkflowA
     if let Some(latent) = find_by_class("EmptyLatentImage") {
         cfg.width = read_i32(latent, "width", 1024);
         cfg.height = read_i32(latent, "height", 1024);
-        cfg.batch_size = read_i32(latent, "batch_size", 1);
     }
 
     if let Some(save) = find_by_class("SaveImage") {

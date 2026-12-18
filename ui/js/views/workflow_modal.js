@@ -300,7 +300,7 @@ export function openWorkflowConfigModal({
       return pos || '（未设置默认模板）';
     };
     const formatSamplingSummary = () =>
-      `${w.samplerName} / ${w.scheduler} · 去噪 ${w.denoise} · 批次 ${w.batchSize}`;
+      `${w.samplerName} / ${w.scheduler} · 去噪 ${w.denoise}`;
     const activeLoraCount = (w.loras || []).filter((l) => l.enabled !== false && l.loraName).length;
 
     ed.innerHTML = `
@@ -416,8 +416,6 @@ export function openWorkflowConfigModal({
 
             <span class="field-label">去噪</span>
             <input data-k="denoise" type="number" step="0.05" min="0" max="1" value="${w.denoise}" />
-            <span class="field-label">批次</span>
-            <input data-k="batchSize" type="number" min="1" max="16" value="${w.batchSize}" />
           </div>
         </div>
       </details>
@@ -461,7 +459,7 @@ export function openWorkflowConfigModal({
         if (el.type === 'number') {
           const num = parseFloat(el.value);
           if (!Number.isNaN(num)) {
-            w[key] = ['width', 'height', 'steps', 'batchSize'].includes(key) ? Math.round(num) : num;
+            w[key] = ['width', 'height', 'steps'].includes(key) ? Math.round(num) : num;
           }
         } else {
           w[key] = el.value;
@@ -469,7 +467,7 @@ export function openWorkflowConfigModal({
         if (key === 'name') renderWfList();
         if (key === 'loaderMode') renderWfEditor();
         if (key === 'positiveTemplate') updatePromptSummary();
-        if (['denoise', 'batchSize'].includes(key)) updateSamplingSummary();
+        if (key === 'denoise') updateSamplingSummary();
       };
       if (el.tagName === 'SELECT') {
         el.onchange = sync;
@@ -701,7 +699,6 @@ export function openWorkflowConfigModal({
       vaeName: '',
       width: 832,
       height: 1216,
-      batchSize: 1,
       steps: 20,
       cfg: 5.0,
       samplerName: 'euler_ancestral',
