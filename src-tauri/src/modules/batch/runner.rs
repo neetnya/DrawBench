@@ -238,24 +238,38 @@ pub async fn run_batch(
     );
     monitor.start().await;
 
+    // 预生成种子表，使种子锁定语义与循环顺序解耦：
+    // - fixed_seed：全部任务共用同一个固定种子
+    // - global_lock_seed：同一批次（round_idx）内全部提示词与工作流共用同一个种子
+    // - lock_seed：同条提示词的同一批次跨原图/工作流/LoRA 共用同一个种子
+    // - 均未开启：每次提交独立随机
+    let round_seeds: Vec<i64> = (0..count_per_prompt)
+        .map(|_| req.fixed_seed.unwrap_or_else(random_seed))
+        .collect();
+    let prompt_seeds: Vec<Vec<i64>> = (0..prompts.len())
+        .map(|_| {
+            (0..count_per_prompt)
+                .map(|r| {
+                    if let Some(fs) = req.fixed_seed {
+                        fs
+                    } else if req.global_lock_seed {
+                        round_seeds[r]
+                    } else {
+                        random_seed()
+                    }
+                })
+                .collect()
+        })
+        .collect();
+
     let mut submitted = 0usize;
     let mut submit_failed = 0usize;
 
-    // 按轮次循环（兼容全局锁定 seed：每轮随机一个 seed，本轮内全部提示词与工作流共用）
-    'outer: for round_idx in 0..count_per_prompt {
-        let round_seed = req.fixed_seed.unwrap_or_else(random_seed);
-
+    // 方案 A（模型优先）：工作流 -> LoRA 队列 -> 提示词组 -> 原图队列 -> 画图批次
+    'outer: for wf in &effective_workflows {
         for (p_idx, prompt) in prompts.iter().enumerate() {
-            let prompt_seed = if let Some(fs) = req.fixed_seed {
-                fs
-            } else if req.global_lock_seed {
-                round_seed
-            } else {
-                random_seed()
-            };
-
             for i2i in &prepared_i2i {
-                for wf in &effective_workflows {
+                for round_idx in 0..count_per_prompt {
                     if cancel.is_cancelled() {
                         break 'outer;
                     }
@@ -263,7 +277,7 @@ pub async fn run_batch(
                     let current_seed = if let Some(fs) = req.fixed_seed {
                         fs
                     } else if req.global_lock_seed || req.lock_seed {
-                        prompt_seed
+                        prompt_seeds[p_idx][round_idx]
                     } else {
                         random_seed()
                     };
@@ -288,7 +302,7 @@ pub async fn run_batch(
                             monitor.track_prompt(pid, wf.name.clone());
                         }
                         emit_log(format!(
-                            "[OK] 已提交 ({submitted}/{total_tasks}) · {} · 提示词 #{} 第 {} 轮 · Seed {}",
+                            "[OK] 已提交 ({submitted}/{total_tasks}) · {} · 提示词 #{} 第 {} 张 · Seed {}",
                             wf.name,
                             p_idx + 1,
                             round_idx + 1,
