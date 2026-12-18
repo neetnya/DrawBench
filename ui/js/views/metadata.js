@@ -135,7 +135,7 @@ export function mountMetadataView(root) {
       row.dataset.idx = String(idx);
       row.innerHTML = `
         <div class="thumb-box">
-          <img src="${escapeHtml(fileToSrc(it.filePath))}" loading="lazy" alt="" />
+          <img src="${escapeHtml(fileToSrc(it.filePath, it._rev))}" loading="lazy" alt="" />
         </div>
         <div class="col grow" style="gap: 2px; min-width: 0;">
           <div style="font-weight: 600; font-size: 12.5px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">
@@ -174,7 +174,7 @@ export function mountMetadataView(root) {
     }
 
     const p = it.parameters || {};
-    const src = fileToSrc(it.filePath);
+    const src = fileToSrc(it.filePath, it._rev);
     $('#m-preview').innerHTML = `<img src="${escapeHtml(src)}" alt="预览" title="点击放大查看" />`;
     const imgEl = $('#m-preview img');
     if (imgEl) imgEl.onclick = () => showImageLightbox(src, it.fileName);
@@ -235,7 +235,8 @@ export function mountMetadataView(root) {
         folder,
         recursive: $('#m-rec').checked,
       });
-      items = scanned;
+      const stamp = Date.now();
+      items = scanned.map((x) => ({ ...x, _rev: stamp }));
       activeIdx = items.length ? 0 : -1;
       renderList();
       selectItem(activeIdx);
@@ -248,6 +249,7 @@ export function mountMetadataView(root) {
 
   async function addFiles(paths) {
     const loaded = [];
+    const stamp = Date.now();
     for (const path of paths) {
       try {
         const info = await invoke('metadata_inspect_file', { path });
@@ -256,9 +258,9 @@ export function mountMetadataView(root) {
             folder: path,
             recursive: $('#m-rec').checked,
           });
-          loaded.push(...dirItems);
+          loaded.push(...dirItems.map((x) => ({ ...x, _rev: stamp })));
         } else {
-          loaded.push(info);
+          loaded.push({ ...info, _rev: stamp });
         }
       } catch {}
     }
@@ -266,16 +268,26 @@ export function mountMetadataView(root) {
       toast('未找到可读取的图片文件', 'error');
       return;
     }
-    const existing = new Set(items.map((x) => x.filePath.toLowerCase()));
-    const fresh = loaded.filter((x) => !existing.has(x.filePath.toLowerCase()));
-    items = [...items, ...fresh];
+    const indexByPath = new Map(items.map((x, i) => [x.filePath.toLowerCase(), i]));
+    const nextItems = [...items];
+    let firstTargetIdx = -1;
+    for (const it of loaded) {
+      const key = it.filePath.toLowerCase();
+      if (indexByPath.has(key)) {
+        const idx = indexByPath.get(key);
+        nextItems[idx] = it;
+        if (firstTargetIdx < 0) firstTargetIdx = idx;
+      } else {
+        const idx = nextItems.length;
+        indexByPath.set(key, idx);
+        nextItems.push(it);
+        if (firstTargetIdx < 0) firstTargetIdx = idx;
+      }
+    }
+    items = nextItems;
     renderList();
-    if (fresh.length > 0) {
-      selectItem(items.length - fresh.length);
-    } else if (loaded.length > 0) {
-      const targetKey = loaded[0].filePath.toLowerCase();
-      const foundIdx = items.findIndex((x) => x.filePath.toLowerCase() === targetKey);
-      if (foundIdx >= 0) selectItem(foundIdx);
+    if (firstTargetIdx >= 0) {
+      selectItem(firstTargetIdx);
     }
     $('#m-status').textContent = `已加载 ${items.length} 张图片`;
   }

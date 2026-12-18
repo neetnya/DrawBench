@@ -20,13 +20,17 @@ export async function listen(eventName, handler) {
   return t.event.listen(eventName, handler);
 }
 
-export function fileToSrc(path) {
+export function fileToSrc(path, cacheKey = '') {
   if (!path) return '';
   const t = getTauri();
-  if (t?.core?.convertFileSrc) {
-    return t.core.convertFileSrc(path);
+  let url = t?.core?.convertFileSrc
+    ? t.core.convertFileSrc(path)
+    : `file:///${path.replace(/\\/g, '/')}`;
+  if (cacheKey !== '' && cacheKey !== null && cacheKey !== undefined) {
+    const sep = url.includes('?') ? '&' : '?';
+    url += `${sep}v=${encodeURIComponent(String(cacheKey))}`;
   }
-  return `file:///${path.replace(/\\/g, '/')}`;
+  return url;
 }
 
 export async function openDialog(options = {}) {
