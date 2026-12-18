@@ -319,14 +319,21 @@ export function openLoraTaggerModal(getContext) {
     host.appendChild(frag);
   }
 
+  function readyItemsForCommit() {
+    return items.filter((it) => it.state === 'done');
+  }
+
   function updateFooter() {
-    const canCommit = !running && items.length > 0;
+    const ready = readyItemsForCommit();
+    const skipped = items.length - ready.length;
+    const canCommit = !running && ready.length > 0;
     $('#lt-commit').disabled = !canCommit;
     $('#lt-run').disabled = running || !items.length;
     $('#lt-stop').disabled = !running;
     $('#lt-pick-dir').disabled = running;
     if (items.length) {
-      $('#lt-footer-note').textContent = `当前文件夹共 ${items.length} 张图 · 已删 ${removedSet.size} 个标签 · 提交将覆盖写入同名 .txt`;
+      const skipNote = skipped > 0 ? `（跳过 ${skipped} 张未打标/失败）` : '';
+      $('#lt-footer-note').textContent = `将覆盖写入 ${ready.length} 个 .txt${skipNote} · 已删 ${removedSet.size} 个标签`;
     } else {
       $('#lt-footer-note').textContent = 'Anima 规范：小写、下划线转空格、逗号+空格分隔、UTF-8 覆盖同名 .txt';
     }
@@ -413,32 +420,41 @@ export function openLoraTaggerModal(getContext) {
   }
 
   async function commitCaptions() {
-    if (running || !items.length) return;
+    const ready = readyItemsForCommit();
+    if (running || !ready.length) return;
+    const skipped = items.length - ready.length;
     const prefix = $('#lt-prefix').value || '';
     try {
       $('#lt-commit').disabled = true;
       const summary = await invoke('tagger_lora_commit', {
-        items: items.map((x) => ({ path: x.path, tags: x.tags })),
+        items: ready.map((x) => ({ path: x.path, tags: x.tags })),
         removedTags: Array.from(removedSet),
         prefix,
       });
-      if (summary.failed > 0) {
-        toast(`已写入 ${summary.saved} 个 .txt，失败 ${summary.failed} 个`, 'error');
-      } else {
-        // 同步内存状态，反映提交后的最新标签
-        const prefixTokens = parsePrefixTokens(prefix);
-        for (const it of items) {
-          it.tags = buildFinalTags(it.tags, removedSet, prefixTokens);
-          it.hasTxt = true;
-          it.state = 'done';
-        }
+      const failedSet = new Set((summary.failedPaths || []).map((p) => p.toLowerCase()));
+      const prefixTokens = parsePrefixTokens(prefix);
+      for (const it of ready) {
+        if (failedSet.has(it.path.toLowerCase())) continue;
+        it.tags = buildFinalTags(it.tags, removedSet, prefixTokens);
+        it.hasTxt = true;
+        it.state = 'done';
+      }
+      if (summary.failed === 0) {
         removedSet.clear();
         $('#lt-prefix').value = '';
-        renderTagCloud();
-        renderImageList();
-        renderActivePreview();
-        $('#lt-status').textContent = `已覆盖写入 ${summary.saved} 个同名 .txt（未写入 results.csv）`;
-        toast(`已覆盖写入 ${summary.saved} 个 .txt 文件`, 'ok');
+      }
+      renderTagCloud();
+      renderImageList();
+      renderActivePreview();
+      const skipMsg = skipped > 0 ? `，跳过 ${skipped} 张未打标/失败` : '';
+      if (summary.failed > 0) {
+        const msg = `已写入 ${summary.saved} 个 .txt，失败 ${summary.failed} 个${skipMsg}`;
+        $('#lt-status').textContent = msg;
+        toast(msg, 'error');
+      } else {
+        const msg = `已覆盖写入 ${summary.saved} 个同名 .txt${skipMsg}（未写入 results.csv）`;
+        $('#lt-status').textContent = msg;
+        toast(msg, 'ok');
       }
     } catch (err) {
       toast(`提交失败：${err}`, 'error');

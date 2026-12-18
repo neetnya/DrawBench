@@ -67,8 +67,8 @@ fn default_preprocess_workers(total: usize, is_gpu: bool) -> usize {
         // GPU 推理时 CPU 空闲，多开预处理线程喂饱 GPU 流水线
         cpus.clamp(2, 6).min(total)
     } else {
-        // CPU 推理时限制预处理线程数，避免与 ORT 推理线程争抢核心
-        (cpus / 2).clamp(2, 3).min(total)
+        // CPU 推理时仅开 1 个后台预解码线程，与主线程推理重叠且不与 ORT 争抢核心
+        1
     }
 }
 
@@ -172,7 +172,10 @@ pub fn run_batch_blocking(
 
             let first = match rx.recv() {
                 Ok(item) => item,
-                Err(_) => break,
+                Err(_) => {
+                    cancelled = cancel.load(Ordering::Relaxed);
+                    break;
+                }
             };
 
             if cancel.load(Ordering::Relaxed) {

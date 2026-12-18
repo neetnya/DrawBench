@@ -25,6 +25,7 @@ pub struct LoraCaptionSaveItem {
 pub struct LoraSaveSummary {
     pub saved: usize,
     pub failed: usize,
+    pub failed_paths: Vec<String>,
     pub errors: Vec<String>,
 }
 
@@ -122,6 +123,7 @@ pub fn commit_lora_captions(
 
     let mut saved = 0usize;
     let mut failed = 0usize;
+    let mut failed_paths = Vec::new();
     let mut errors = Vec::new();
 
     for item in items {
@@ -156,6 +158,7 @@ pub fn commit_lora_captions(
             Ok(()) => saved += 1,
             Err(e) => {
                 failed += 1;
+                failed_paths.push(item.path.clone());
                 errors.push(format!("{}: {e}", txt_path.display()));
             }
         }
@@ -164,6 +167,7 @@ pub fn commit_lora_captions(
     LoraSaveSummary {
         saved,
         failed,
+        failed_paths,
         errors,
     }
 }

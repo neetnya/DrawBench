@@ -528,11 +528,11 @@ pub async fn tagger_lora_run(
     let app_emit = app.clone();
     let exec_device = ExecutionDevice::from_str_lossy(device.as_deref().unwrap_or("auto"));
 
-    // Anima LoRA 训练格式：下划线转空格、不转义括号、无末尾逗号、不写入 results.csv
+    // Anima LoRA 训练格式统一由回调 format_anima_tag 处理（保留 score_* 下划线、不转义括号、不写 CSV）
     let options = TaggerOptions {
         threshold,
         character_threshold,
-        replace_underscore: true,
+        replace_underscore: false,
         trailing_comma: false,
         escape_parens: false,
     };
