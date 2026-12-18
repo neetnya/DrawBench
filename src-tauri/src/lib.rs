@@ -22,6 +22,29 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .manage(state)
+        .setup(|app| {
+            #[cfg(target_os = "windows")]
+            {
+                use tauri::Manager;
+                use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Settings4;
+                use windows_core::Interface;
+
+                if let Some(window) = app.get_webview_window("main") {
+                    let _ = window.with_webview(|webview| unsafe {
+                        if let Ok(core) = webview.controller().CoreWebView2() {
+                            if let Ok(settings) = core.Settings() {
+                                if let Ok(settings4) = settings.cast::<ICoreWebView2Settings4>() {
+                                    let _ = settings4.SetIsGeneralAutofillEnabled(false);
+                                    let _ = settings4.SetIsPasswordAutosaveEnabled(false);
+                                }
+                            }
+                        }
+                    });
+                }
+            }
+            let _ = app;
+            Ok(())
+        })
         .invoke_handler(tauri::generate_handler![
             // App
             commands::get_app_paths,

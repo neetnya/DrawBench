@@ -95,7 +95,48 @@ function switchModule(id) {
   });
 }
 
+function disableNativeAutocomplete() {
+  const apply = (el) => {
+    if (!(el instanceof Element)) return;
+    if (el.matches('input, textarea, form')) {
+      el.setAttribute('autocomplete', 'off');
+      el.setAttribute('autocorrect', 'off');
+      el.setAttribute('autocapitalize', 'off');
+      el.setAttribute('spellcheck', 'false');
+    }
+    el.querySelectorAll?.('input, textarea, form').forEach((child) => {
+      child.setAttribute('autocomplete', 'off');
+      child.setAttribute('autocorrect', 'off');
+      child.setAttribute('autocapitalize', 'off');
+      child.setAttribute('spellcheck', 'false');
+    });
+  };
+
+  apply(document.body);
+
+  const observer = new MutationObserver((mutations) => {
+    for (const m of mutations) {
+      for (const node of m.addedNodes) {
+        apply(node);
+      }
+    }
+  });
+  observer.observe(document.body, { childList: true, subtree: true });
+
+  document.addEventListener(
+    'focusin',
+    (e) => {
+      if (e.target instanceof Element && e.target.matches('input, textarea')) {
+        apply(e.target);
+      }
+    },
+    true
+  );
+}
+
 function initShell() {
+  disableNativeAutocomplete();
+
   const navList = document.getElementById('nav-list');
   for (const mod of MODULES) {
     const btn = document.createElement('button');

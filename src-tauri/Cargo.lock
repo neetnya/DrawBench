@@ -933,6 +933,8 @@ dependencies = [
  "urlencoding",
  "uuid",
  "walkdir",
+ "webview2-com",
+ "windows-core",
 ]
 
 [[package]]
