@@ -22,6 +22,7 @@ use crate::modules::tagger::catalog::{guess_model_sources, scan_models};
 use crate::modules::tagger::models::{
     ModelInfo, SavedRecord, TaggerOptions, TaggerSettings,
 };
+use crate::modules::tagger::onnx::ExecutionDevice;
 use crate::modules::tagger::results::ResultWriter;
 use crate::modules::tagger::runner::{run_batch_blocking, PauseFlag};
 use crate::modules::tagger::vocabulary::{format_copy, restore_hits, TagVocabulary};
@@ -393,6 +394,7 @@ pub struct TaggerRunResponse {
     pub cancelled: bool,
     pub total_ms: u64,
     pub avg_infer_ms: u64,
+    pub provider: String,
 }
 
 #[tauri::command]
@@ -402,6 +404,7 @@ pub async fn tagger_start(
     files: Vec<String>,
     model_name: String,
     threads: usize,
+    device: Option<String>,
     options: TaggerOptions,
 ) -> Result<TaggerRunResponse, String> {
     if files.is_empty() {
@@ -425,6 +428,7 @@ pub async fn tagger_start(
     let onnx_path = PathBuf::from(&model.onnx_path);
     let csv_path = PathBuf::from(&model.csv_path);
     let app_emit = app.clone();
+    let exec_device = ExecutionDevice::from_str_lossy(device.as_deref().unwrap_or("auto"));
 
     let result = tokio::task::spawn_blocking(move || {
         run_batch_blocking(
@@ -432,6 +436,7 @@ pub async fn tagger_start(
             &onnx_path,
             &csv_path,
             threads.clamp(1, 16),
+            exec_device,
             &options,
             &writer,
             pause,
@@ -451,6 +456,7 @@ pub async fn tagger_start(
         cancelled: out.cancelled,
         total_ms: out.total_ms,
         avg_infer_ms: out.total_infer_ms / out.ok.max(1) as u64,
+        provider: out.provider,
     })
 }
 

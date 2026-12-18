@@ -1,6 +1,6 @@
 use super::catalog::scan_models;
 use super::models::TaggerOptions;
-use super::onnx::OnnxTagger;
+use super::onnx::{ExecutionDevice, OnnxTagger};
 use super::preprocess::prepare_wd14_input;
 use super::results::ResultWriter;
 use super::runner::{run_batch_blocking, PauseFlag};
@@ -27,6 +27,7 @@ pub fn run_cli(args: &[String], app_paths: &AppPaths) -> i32 {
     let mut model_path: Option<PathBuf> = None;
     let mut threshold = 0.35_f64;
     let mut char_threshold = 0.85_f64;
+    let mut device = ExecutionDevice::Auto;
     let mut threads = std::thread::available_parallelism()
         .map(|n| (n.get() / 2).clamp(1, 8))
         .unwrap_or(4);
@@ -34,7 +35,6 @@ pub fn run_cli(args: &[String], app_paths: &AppPaths) -> i32 {
     let mut dump_path: Option<PathBuf> = None;
     let mut underscore = true;
     let mut trailing = false;
-    let mut sort_by_score = false;
     let mut escape_parens = false;
     let mut quiet = false;
 
@@ -62,6 +62,9 @@ pub fn run_cli(args: &[String], app_paths: &AppPaths) -> i32 {
                         .parse()
                         .map_err(|_| "无效的 --char-threshold 数值".to_string())?;
                 }
+                "--device" => {
+                    device = ExecutionDevice::from_str_lossy(&next_val(&mut i)?);
+                }
                 "--threads" => {
                     threads = next_val(&mut i)?
                         .parse()
@@ -73,7 +76,6 @@ pub fn run_cli(args: &[String], app_paths: &AppPaths) -> i32 {
                 "--no-underscore" => underscore = false,
                 "--trailing" => trailing = true,
                 "--no-trailing" => trailing = false,
-                "--sort" => sort_by_score = true,
                 "--escape-parens" => escape_parens = true,
                 "--no-escape-parens" => escape_parens = false,
                 "--quiet" => quiet = true,
@@ -91,8 +93,8 @@ pub fn run_cli(args: &[String], app_paths: &AppPaths) -> i32 {
 
     if input_paths.is_empty() {
         eprintln!(
-            "用法: DrawBench.exe tagger --cli <目录或图片...> [--model <onnx>] [--threshold 0.35] \
-             [--char-threshold 0.85] [--threads 8] [--csv out.csv] [--sort] [--no-underscore] \
+            "用法: DrawBench.exe tagger --cli <目录或图片...> [--model <onnx>] [--device auto|cuda|directml|coreml|cpu] \
+             [--threshold 0.35] [--char-threshold 0.85] [--threads 8] [--csv out.csv] [--no-underscore] \
              [--trailing] [--escape-parens] [--quiet]"
         );
         return 2;
@@ -128,7 +130,7 @@ pub fn run_cli(args: &[String], app_paths: &AppPaths) -> i32 {
     }
 
     if let Some(dump) = dump_path {
-        if let Err(e) = dump_scores(&model, &csv_vocab_path, &files, threads, &dump) {
+        if let Err(e) = dump_scores(&model, &csv_vocab_path, &files, threads, device, &dump) {
             eprintln!("导出分数失败：{e}");
             return 1;
         }
@@ -138,10 +140,8 @@ pub fn run_cli(args: &[String], app_paths: &AppPaths) -> i32 {
     let options = TaggerOptions {
         threshold,
         character_threshold: char_threshold,
-        output_rating: true,
         replace_underscore: underscore,
         trailing_comma: trailing,
-        sort_by_score,
         escape_parens,
     };
 
@@ -163,6 +163,7 @@ pub fn run_cli(args: &[String], app_paths: &AppPaths) -> i32 {
         &model,
         &csv_vocab_path,
         threads,
+        device,
         &options,
         &writer,
         pause,
@@ -183,7 +184,8 @@ pub fn run_cli(args: &[String], app_paths: &AppPaths) -> i32 {
             let avg_infer = out.total_infer_ms / out.ok.max(1) as u64;
             let avg_all = out.total_ms / (out.ok + out.failed).max(1) as u64;
             println!(
-                "完成: 成功 {}，失败 {}，总用时 {:.1}s（推理 {} ms/张，含解码约 {} ms/张）",
+                "完成 [{}]: 成功 {}，失败 {}，总用时 {:.1}s（推理 {} ms/张，含解码约 {} ms/张）",
+                out.provider,
                 out.ok,
                 out.failed,
                 out.total_ms as f64 / 1000.0,
@@ -239,10 +241,11 @@ fn dump_scores(
     csv_path: &Path,
     files: &[PathBuf],
     threads: usize,
+    device: ExecutionDevice,
     dump_path: &Path,
 ) -> Result<(), String> {
     let vocab = TagVocabulary::load(csv_path)?;
-    let mut tagger = OnnxTagger::load(model, threads)?;
+    let mut tagger = OnnxTagger::load(model, threads, device)?;
     tagger.warmup()?;
 
     let mut root = Map::new();

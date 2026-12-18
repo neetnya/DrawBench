@@ -9,6 +9,9 @@ fn default_char_threshold() -> f64 {
 fn default_true() -> bool {
     true
 }
+fn default_device() -> String {
+    "auto".to_string()
+}
 fn default_threads() -> usize {
     let cpus = std::thread::available_parallelism()
         .map(|n| n.get())
@@ -24,13 +27,9 @@ pub struct TaggerOptions {
     #[serde(default = "default_char_threshold")]
     pub character_threshold: f64,
     #[serde(default = "default_true")]
-    pub output_rating: bool,
-    #[serde(default = "default_true")]
     pub replace_underscore: bool,
     #[serde(default)]
     pub trailing_comma: bool,
-    #[serde(default)]
-    pub sort_by_score: bool,
     #[serde(default = "default_true")]
     pub escape_parens: bool,
 }
@@ -40,10 +39,8 @@ impl Default for TaggerOptions {
         Self {
             threshold: 0.35,
             character_threshold: 0.85,
-            output_rating: true,
             replace_underscore: true,
             trailing_comma: false,
-            sort_by_score: false,
             escape_parens: true,
         }
     }
@@ -61,15 +58,13 @@ pub struct TaggerSettings {
     #[serde(default = "default_char_threshold")]
     pub character_threshold: f64,
     #[serde(default = "default_true")]
-    pub output_rating: bool,
-    #[serde(default = "default_true")]
     pub replace_underscore: bool,
     #[serde(default)]
     pub trailing_comma: bool,
-    #[serde(default)]
-    pub sort_by_score: bool,
     #[serde(default = "default_true")]
     pub escape_parens: bool,
+    #[serde(default = "default_device")]
+    pub device: String,
     #[serde(default = "default_threads")]
     pub threads: usize,
     #[serde(default = "default_true")]
@@ -83,11 +78,10 @@ impl Default for TaggerSettings {
             last_source_dir: None,
             threshold: 0.35,
             character_threshold: 0.85,
-            output_rating: true,
             replace_underscore: true,
             trailing_comma: false,
-            sort_by_score: false,
             escape_parens: true,
+            device: default_device(),
             threads: default_threads(),
             recursive: true,
         }
@@ -99,10 +93,8 @@ impl TaggerSettings {
         TaggerOptions {
             threshold: self.threshold,
             character_threshold: self.character_threshold,
-            output_rating: self.output_rating,
             replace_underscore: self.replace_underscore,
             trailing_comma: self.trailing_comma,
-            sort_by_score: self.sort_by_score,
             escape_parens: self.escape_parens,
         }
     }

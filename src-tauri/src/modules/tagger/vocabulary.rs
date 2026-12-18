@@ -208,13 +208,9 @@ pub fn format_copy(hits: &[TagHit], options: &TaggerOptions) -> String {
     if hits.is_empty() {
         return String::new();
     }
-    let mut ordered: Vec<&TagHit> = hits.iter().collect();
-    if options.sort_by_score {
-        ordered.sort_by(|a, b| b.score.total_cmp(&a.score));
-    }
 
-    let parts: Vec<String> = ordered
-        .into_iter()
+    let parts: Vec<String> = hits
+        .iter()
         .map(|h| {
             let mut name = if options.replace_underscore {
                 h.name.replace('_', " ")

@@ -1,4 +1,4 @@
-use super::models::{SavedRecord, TagResult, TaggerOptions};
+use super::models::{SavedRecord, TagResult};
 use crate::core::logging;
 use parking_lot::Mutex;
 use std::collections::HashMap;
@@ -68,13 +68,7 @@ impl ResultWriter {
         self.save_locked(&mut g)
     }
 
-    pub fn write(
-        &self,
-        image_path: &Path,
-        result: &TagResult,
-        options: &TaggerOptions,
-        flush: bool,
-    ) -> Result<(), String> {
+    pub fn write(&self, image_path: &Path, result: &TagResult, flush: bool) -> Result<(), String> {
         let mut g = self.inner.lock();
         self.ensure_loaded(&mut g);
         if g.load_failed {
@@ -94,16 +88,8 @@ impl ResultWriter {
             .unwrap_or("");
         let key = make_key(dir, file);
 
-        let rating = if options.output_rating {
-            result.rating.as_str()
-        } else {
-            ""
-        };
-        let score = if options.output_rating {
-            format!("{:.4}", result.rating_score)
-        } else {
-            String::new()
-        };
+        let rating = result.rating.as_str();
+        let score = format!("{:.4}", result.rating_score);
 
         let line = format!(
             "{},{},{},{},{},{}",

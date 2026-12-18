@@ -22,7 +22,7 @@ export function mountTaggerView(root) {
 
   function currentFormatKey() {
     const o = readOptions();
-    return `${$('#t-model').value || ''}|${o.replaceUnderscore}|${o.trailingComma}|${o.sortByScore}|${o.escapeParens}`;
+    return `${$('#t-model').value || ''}|${o.replaceUnderscore}|${o.trailingComma}|${o.escapeParens}`;
   }
 
   root.innerHTML = `
@@ -92,7 +92,7 @@ export function mountTaggerView(root) {
       <div class="scroll-stack" style="padding-right: 2px;">
         <div class="card">
           <div class="card-head"><span class="card-title">检测参数</span></div>
-          <div class="card-body col" style="padding: 10px 12px; gap: 2px;">
+          <div class="card-body col" style="padding: 10px 12px; gap: 4px;">
             <div class="slider-row">
               <div class="row">
                 <span class="field-label grow">普通标签阈值</span>
@@ -109,13 +109,20 @@ export function mountTaggerView(root) {
               <input id="t-cthr" type="range" min="0.05" max="0.99" step="0.01" value="0.85" />
             </div>
 
-            <label class="check-label" style="margin: 2px 0 10px 0;">
-              <input id="t-opt-rating" type="checkbox" checked />附带分级标签（general / sensitive）
-            </label>
+            <div class="col" style="gap: 4px; margin: 4px 0 8px 0;">
+              <span class="field-label">推理设备</span>
+              <select id="t-device" style="width: 100%;">
+                <option value="auto">自动（优先 GPU）</option>
+                <option value="cuda">NVIDIA CUDA</option>
+                <option value="directml">DirectML（Windows GPU）</option>
+                <option value="cpu">仅 CPU</option>
+              </select>
+              <span class="sub-text" style="font-size: 11px;">需对应 GPU 版 onnxruntime.dll，不可用时自动回退 CPU。</span>
+            </div>
 
             <div class="slider-row" style="margin-bottom: 2px;">
               <div class="row">
-                <span class="field-label grow">推理线程</span>
+                <span class="field-label grow">CPU 推理线程</span>
                 <span id="t-threads-val" style="font-weight: 600; color: var(--accent-deep);">4</span>
               </div>
               <input id="t-threads" type="range" min="1" max="16" step="1" value="4" />
@@ -131,7 +138,6 @@ export function mountTaggerView(root) {
             <label class="check-label"><input id="t-opt-us" type="checkbox" checked />下划线转空格</label>
             <label class="check-label"><input id="t-opt-comma" type="checkbox" />末尾加逗号</label>
             <label class="check-label"><input id="t-opt-esc" type="checkbox" checked />括号转义为 \\( \\)</label>
-            <label class="check-label"><input id="t-opt-sort" type="checkbox" />按分数降序</label>
           </div>
         </div>
 
@@ -169,10 +175,8 @@ export function mountTaggerView(root) {
     return {
       threshold: parseFloat($('#t-thr').value) || 0.35,
       characterThreshold: parseFloat($('#t-cthr').value) || 0.85,
-      outputRating: $('#t-opt-rating').checked,
       replaceUnderscore: $('#t-opt-us').checked,
       trailingComma: $('#t-opt-comma').checked,
-      sortByScore: $('#t-opt-sort').checked,
       escapeParens: $('#t-opt-esc').checked,
     };
   }
@@ -185,11 +189,10 @@ export function mountTaggerView(root) {
       modelName: $('#t-model').value || null,
       threshold: opt.threshold,
       characterThreshold: opt.characterThreshold,
-      outputRating: opt.outputRating,
       replaceUnderscore: opt.replaceUnderscore,
       trailingComma: opt.trailingComma,
-      sortByScore: opt.sortByScore,
       escapeParens: opt.escapeParens,
+      device: $('#t-device').value || 'auto',
       threads: Math.max(1, Math.min(16, parseInt($('#t-threads').value || '4', 10) || 4)),
       recursive: $('#t-rec').checked,
     };
@@ -440,11 +443,13 @@ export function mountTaggerView(root) {
         files: filesToRun,
         modelName,
         threads: Math.max(1, Math.min(16, parseInt($('#t-threads').value || '4', 10) || 4)),
+        device: $('#t-device').value || 'auto',
         options: readOptions(),
       });
+      const providerTag = res.provider ? ` [${res.provider}]` : '';
       const msg = res.cancelled
-        ? `已停止：成功 ${res.ok}，失败 ${res.failed}`
-        : `完成：成功 ${res.ok}，失败 ${res.failed}（均耗时 ${res.avgInferMs}ms/张）`;
+        ? `已停止${providerTag}：成功 ${res.ok}，失败 ${res.failed}`
+        : `完成${providerTag}：成功 ${res.ok}，失败 ${res.failed}（均耗时 ${res.avgInferMs}ms/张）`;
       $('#t-status').textContent = msg;
       toast(msg, res.failed > 0 ? 'error' : 'ok');
     } catch (err) {
@@ -511,13 +516,12 @@ export function mountTaggerView(root) {
     settings = await invoke('tagger_get_settings');
     $('#t-thr').value = settings.threshold ?? 0.35;
     $('#t-cthr').value = settings.characterThreshold ?? 0.85;
+    $('#t-device').value = settings.device || 'auto';
     $('#t-threads').value = settings.threads ?? 4;
     $('#t-rec').checked = settings.recursive ?? true;
     $('#t-opt-us').checked = settings.replaceUnderscore ?? true;
     $('#t-opt-esc').checked = settings.escapeParens ?? true;
     $('#t-opt-comma').checked = !!settings.trailingComma;
-    $('#t-opt-sort').checked = !!settings.sortByScore;
-    $('#t-opt-rating').checked = settings.outputRating ?? true;
     syncSliderLabels();
     await refreshModels();
     await loadHistory(true);
@@ -529,6 +533,7 @@ export function mountTaggerView(root) {
     $(id).onchange = saveSettings;
   }
 
+  $('#t-device').onchange = () => saveSettings();
   $('#t-model').onchange = () => {
     saveSettings();
     refreshActiveOutput();
@@ -605,7 +610,7 @@ export function mountTaggerView(root) {
     refreshActiveOutput();
   };
 
-  for (const id of ['#t-opt-us', '#t-opt-esc', '#t-opt-comma', '#t-opt-sort', '#t-opt-rating']) {
+  for (const id of ['#t-opt-us', '#t-opt-esc', '#t-opt-comma']) {
     $(id).onchange = () => {
       saveSettings();
       refreshActiveOutput();
