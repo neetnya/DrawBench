@@ -80,7 +80,7 @@ pub fn run_batch_blocking(
     threads: usize,
     device: ExecutionDevice,
     options: &TaggerOptions,
-    writer: &ResultWriter,
+    writer: Option<&ResultWriter>,
     pause: Arc<PauseFlag>,
     cancel: Arc<AtomicBool>,
     on_update: impl Fn(TaggerItemUpdate),
@@ -261,7 +261,9 @@ pub fn run_batch_blocking(
 
                 let step = probs_res.and_then(|probs| {
                     let res = vocab.evaluate(&probs, options)?;
-                    writer.write(file, &res, flush)?;
+                    if let Some(w) = writer {
+                        w.write(file, &res, flush)?;
+                    }
                     Ok(res)
                 });
 
@@ -299,7 +301,9 @@ pub fn run_batch_blocking(
         drop(rx);
     });
 
-    let _ = writer.flush();
+    if let Some(w) = writer {
+        let _ = w.flush();
+    }
 
     Ok(TaggerBatchOutcome {
         ok: ok_count,

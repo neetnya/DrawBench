@@ -22,6 +22,10 @@ use crate::modules::tagger::catalog::{guess_model_sources, scan_models};
 use crate::modules::tagger::models::{
     ModelInfo, SavedRecord, TaggerOptions, TaggerSettings,
 };
+use crate::modules::tagger::lora::{
+    commit_lora_captions, format_anima_tag, scan_lora_folder, LoraCaptionSaveItem,
+    LoraImageCaption, LoraSaveSummary,
+};
 use crate::modules::tagger::onnx::ExecutionDevice;
 use crate::modules::tagger::results::ResultWriter;
 use crate::modules::tagger::runner::{run_batch_blocking, PauseFlag};
@@ -438,7 +442,7 @@ pub async fn tagger_start(
             threads.clamp(1, 16),
             exec_device,
             &options,
-            &writer,
+            Some(&writer),
             pause,
             cancel,
             |update| {
@@ -482,6 +486,108 @@ pub fn tagger_cancel(state: State<'_, AppState>) {
     if let Some(p) = state.tagger_pause.lock().as_ref() {
         p.resume();
     }
+}
+
+#[tauri::command]
+pub async fn tagger_lora_scan_folder(folder: String) -> Result<Vec<LoraImageCaption>, String> {
+    tokio::task::spawn_blocking(move || scan_lora_folder(Path::new(&folder)))
+        .await
+        .map_err(|e| format!("扫描 LoRA 文件夹线程异常：{e}"))?
+}
+
+#[tauri::command]
+pub async fn tagger_lora_run(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    files: Vec<String>,
+    model_name: String,
+    threads: usize,
+    device: Option<String>,
+    threshold: f64,
+    character_threshold: f64,
+) -> Result<TaggerRunResponse, String> {
+    if files.is_empty() {
+        return Err("当前文件夹内没有可反推的图片。".into());
+    }
+
+    let cancel = Arc::new(AtomicBool::new(false));
+    let pause = Arc::new(PauseFlag::new());
+    let _cancel_guard = SlotGuard::try_acquire(&state.tagger_cancel, cancel.clone())
+        .ok_or_else(|| "已有反推任务正在运行中。".to_string())?;
+    let _pause_guard = SlotGuard::try_acquire(&state.tagger_pause, pause.clone());
+
+    let models = scan_models(&state.paths.models_dir);
+    let model = models
+        .into_iter()
+        .find(|m| m.name.eq_ignore_ascii_case(&model_name))
+        .ok_or_else(|| format!("找不到模型：{model_name}"))?;
+
+    let paths_buf: Vec<PathBuf> = files.into_iter().map(PathBuf::from).collect();
+    let onnx_path = PathBuf::from(&model.onnx_path);
+    let csv_path = PathBuf::from(&model.csv_path);
+    let app_emit = app.clone();
+    let exec_device = ExecutionDevice::from_str_lossy(device.as_deref().unwrap_or("auto"));
+
+    // Anima LoRA 训练格式：下划线转空格、不转义括号、无末尾逗号、不写入 results.csv
+    let options = TaggerOptions {
+        threshold,
+        character_threshold,
+        replace_underscore: true,
+        trailing_comma: false,
+        escape_parens: false,
+    };
+
+    let result = tokio::task::spawn_blocking(move || {
+        run_batch_blocking(
+            &paths_buf,
+            &onnx_path,
+            &csv_path,
+            threads.clamp(1, 16),
+            exec_device,
+            &options,
+            None,
+            pause,
+            cancel,
+            |mut update| {
+                if update.state == "done" && !update.tags.is_empty() {
+                    update.copy_text = update
+                        .tags
+                        .split(", ")
+                        .map(format_anima_tag)
+                        .filter(|t| !t.is_empty())
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                }
+                let _ = app_emit.emit("tagger:lora-item", update);
+            },
+        )
+    })
+    .await
+    .map_err(|e| format!("LoRA 反推线程异常：{e}"))?;
+
+    let out = result?;
+    Ok(TaggerRunResponse {
+        ok: out.ok,
+        failed: out.failed,
+        cancelled: out.cancelled,
+        total_ms: out.total_ms,
+        avg_infer_ms: out.total_infer_ms / out.ok.max(1) as u64,
+        provider: out.provider,
+    })
+}
+
+#[tauri::command]
+pub async fn tagger_lora_commit(
+    items: Vec<LoraCaptionSaveItem>,
+    removed_tags: Vec<String>,
+    prefix: String,
+) -> Result<LoraSaveSummary, String> {
+    if items.is_empty() {
+        return Err("没有可提交的图片打标结果。".into());
+    }
+    tokio::task::spawn_blocking(move || commit_lora_captions(&items, &removed_tags, &prefix))
+        .await
+        .map_err(|e| format!("写入 LoRA 标签线程异常：{e}"))
 }
 
 // =========================================================================

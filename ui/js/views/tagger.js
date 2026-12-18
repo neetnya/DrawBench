@@ -9,6 +9,7 @@ import {
   toast,
 } from '../api.js';
 import { Bridge } from '../state.js';
+import { openLoraTaggerModal } from './lora_tagger_modal.js';
 
 export function mountTaggerView(root) {
   let settings = null;
@@ -35,6 +36,7 @@ export function mountTaggerView(root) {
       <button id="t-start-sel" class="btn">反推选中</button>
       <button id="t-pause" class="btn" disabled>暂停</button>
       <button id="t-stop" class="btn btn-danger" disabled>停止</button>
+      <button id="t-lora-mode" class="btn">LoRA 打标</button>
       <span class="grow"></span>
       <select id="t-model" style="width: 225px;"></select>
       <button id="t-refresh-models" class="btn btn-sm">刷新</button>
@@ -647,6 +649,20 @@ export function mountTaggerView(root) {
   $('#t-stop').onclick = async () => {
     await invoke('tagger_cancel');
     toast('正在停止反推…');
+  };
+
+  $('#t-lora-mode').onclick = () => {
+    if (running) {
+      toast('请等待当前反推任务结束后再打开 LoRA 打标', 'error');
+      return;
+    }
+    openLoraTaggerModal(() => ({
+      modelName: $('#t-model').value || '',
+      threshold: parseFloat($('#t-thr').value) || 0.35,
+      characterThreshold: parseFloat($('#t-cthr').value) || 0.85,
+      threads: Math.max(1, Math.min(16, parseInt($('#t-threads').value || '4', 10) || 4)),
+      device: $('#t-device').value || 'auto',
+    }));
   };
 
   $('#t-copy').onclick = async () => {

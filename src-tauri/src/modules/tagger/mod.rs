@@ -1,5 +1,6 @@
 pub mod catalog;
 pub mod cli;
+pub mod lora;
 pub mod models;
 pub mod onnx;
 pub mod preprocess;

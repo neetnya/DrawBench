@@ -61,6 +61,9 @@ pub fn run() {
             commands::tagger_pause,
             commands::tagger_resume,
             commands::tagger_cancel,
+            commands::tagger_lora_scan_folder,
+            commands::tagger_lora_run,
+            commands::tagger_lora_commit,
             // Collage
             commands::collage_get_settings,
             commands::collage_save_settings,

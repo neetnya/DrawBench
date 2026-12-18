@@ -165,7 +165,7 @@ pub fn run_cli(args: &[String], app_paths: &AppPaths) -> i32 {
         threads,
         device,
         &options,
-        &writer,
+        Some(&writer),
         pause,
         cancel,
         |u| {
