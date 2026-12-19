@@ -92,18 +92,35 @@ export function createSearchPicker(opts) {
       left = Math.max(10, window.innerWidth - finalW - 10);
     }
 
-    const spaceBelow = window.innerHeight - rect.bottom - 12;
-    const popMaxH = 340;
-    const openUp = spaceBelow < 220 && rect.top > spaceBelow;
+    const margin = 12;
+    const gap = 4;
+    const viewportH = Math.max(240, window.innerHeight - margin * 2);
+    const hasCats = categories.length > 0;
+    const popMaxH = Math.min(hasCats ? 460 : 360, viewportH);
+    const minComfortH = Math.min(hasCats ? 340 : 260, viewportH);
+
+    const spaceBelow = window.innerHeight - rect.bottom - margin - gap;
+    const spaceAbove = rect.top - margin - gap;
 
     pop.style.width = `${finalW}px`;
     pop.style.left = `${left}px`;
-    if (openUp) {
-      pop.style.bottom = `${window.innerHeight - rect.top + 4}px`;
+    if (spaceBelow >= minComfortH) {
+      pop.style.top = `${rect.bottom + gap}px`;
+      pop.style.maxHeight = `${Math.min(popMaxH, spaceBelow)}px`;
+    } else if (spaceAbove >= minComfortH) {
+      pop.style.bottom = `${window.innerHeight - rect.top + gap}px`;
+      pop.style.maxHeight = `${Math.min(popMaxH, spaceAbove)}px`;
     } else {
-      pop.style.top = `${rect.bottom + 4}px`;
+      // 触发按钮在窗口中部、上下单侧空间都不足时，直接夹紧在视口内以保证充足列表高度
+      const idealTop =
+        spaceBelow >= spaceAbove ? rect.bottom + gap : rect.top - gap - popMaxH;
+      const clampedTop = Math.max(
+        margin,
+        Math.min(idealTop, window.innerHeight - margin - popMaxH)
+      );
+      pop.style.top = `${clampedTop}px`;
+      pop.style.maxHeight = `${popMaxH}px`;
     }
-    pop.style.maxHeight = `${Math.min(popMaxH, Math.max(180, openUp ? rect.top - 16 : spaceBelow))}px`;
 
     let selectedCat = '';
     if (categories.length && typeof getInitialCategory === 'function') {

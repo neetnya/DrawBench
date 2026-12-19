@@ -979,6 +979,8 @@ input:focus, select:focus, textarea:focus {
   display: flex;
   flex-wrap: wrap;
   gap: 4px;
+  max-height: 76px;
+  overflow-y: auto;
 }
 
 .cat-pill {
