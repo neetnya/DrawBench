@@ -440,7 +440,7 @@ export function mountBatchView(root) {
       a.localeCompare(b, undefined, { sensitivity: 'base' })
     );
     const selected = new Set(queuedLoras);
-    let activeCat = '';
+    let activeCat = Bridge.resolveLoraCategory(settings.loraCategories || []);
 
     const wrap = document.createElement('div');
     wrap.className = 'col grow';
@@ -465,6 +465,7 @@ export function mountBatchView(root) {
         pill.textContent = c || '全部';
         pill.onclick = () => {
           activeCat = c;
+          Bridge.setLoraCategoryFilter(c);
           renderCats();
           render();
         };

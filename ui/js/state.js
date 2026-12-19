@@ -8,6 +8,15 @@ const handlers = {
   quickSearchRefresh: null,
 };
 
+const LORA_CAT_STORAGE_KEY = 'drawbench.loraCategoryFilter';
+let loraCategoryFilter = (() => {
+  try {
+    return localStorage.getItem(LORA_CAT_STORAGE_KEY) || '';
+  } catch {
+    return '';
+  }
+})();
+
 export const Bridge = {
   registerNavigate(fn) {
     handlers.navigate = fn;
@@ -55,5 +64,26 @@ export const Bridge = {
 
   notifyQuickSearchUpdated() {
     handlers.quickSearchRefresh?.();
+  },
+
+  getLoraCategoryFilter() {
+    return loraCategoryFilter;
+  },
+
+  setLoraCategoryFilter(cat) {
+    loraCategoryFilter = (cat || '').trim();
+    try {
+      localStorage.setItem(LORA_CAT_STORAGE_KEY, loraCategoryFilter);
+    } catch {}
+  },
+
+  resolveLoraCategory(categories = [], { allowNone = false } = {}) {
+    const saved = loraCategoryFilter;
+    if (!saved) return '';
+    if (saved === '__none__') return allowNone ? '__none__' : '';
+    const matched = (categories || []).find(
+      (c) => (c || '').trim().toLowerCase() === saved.toLowerCase()
+    );
+    return matched || '';
   },
 };

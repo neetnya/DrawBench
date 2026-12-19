@@ -1,5 +1,6 @@
 import { closeModal, escapeHtml, invoke, openDialog, showModal, toast } from '../api.js';
 import { closeActivePicker, createSearchPicker } from '../picker.js';
+import { Bridge } from '../state.js';
 
 const FALLBACK_CATALOG = {
   checkpoints: [],
@@ -89,7 +90,7 @@ export function openWorkflowConfigModal({
   let promptExpanded = false;
   let samplingExpanded = false;
   let globalSearch = '';
-  let globalCatFilter = '__all__';
+  let globalCatFilter = Bridge.resolveLoraCategory(draftCategories, { allowNone: true }) || '__all__';
 
   function findProfile(loraName) {
     const key = (loraName || '').trim().toLowerCase();
@@ -645,6 +646,8 @@ export function openWorkflowConfigModal({
           value: l.loraName,
           items: pickerItems,
           categories: draftCategories,
+          getInitialCategory: () => Bridge.resolveLoraCategory(draftCategories),
+          onCategoryChange: (cat) => Bridge.setLoraCategoryFilter(cat),
           placeholder: '点击选择或搜索 LoRA（支持别名/分类）…',
           searchPlaceholder: '输入路径、别名或分类过滤 LoRA…',
           onChange: (val) => {
@@ -775,7 +778,7 @@ export function openWorkflowConfigModal({
   // ==================== Tab 2: 全局 LoRA 管理（左列表 + 右详情，告别挤压重叠！） ====================
   function renderGlCategoryFilter() {
     const sel = $('#gl-cat-filter');
-    const prev = globalCatFilter;
+    const prev = Bridge.resolveLoraCategory(draftCategories, { allowNone: true }) || '__all__';
     sel.innerHTML =
       `<option value="__all__">全部分类</option><option value="__none__">未分类</option>` +
       draftCategories
@@ -992,6 +995,7 @@ export function openWorkflowConfigModal({
   };
   $('#gl-cat-filter').onchange = (e) => {
     globalCatFilter = e.target.value;
+    Bridge.setLoraCategoryFilter(globalCatFilter === '__all__' ? '' : globalCatFilter);
     renderGlList();
   };
 

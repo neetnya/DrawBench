@@ -17,6 +17,8 @@ registerModalCloseHook(closeActivePicker);
  *   value: string
  *   items: Array<string | { value, label?, sub?, category?, searchText? }>
  *   categories?: string[]          // 若提供，显示分类胶囊快捷筛选条（LoraPicker 用）
+ *   getInitialCategory?: () => string
+ *   onCategoryChange?: (cat: string) => void
  *   placeholder?: string
  *   searchPlaceholder?: string
  *   allowCustom?: boolean          // 默认 true：ComfyUI 未启动时也允许手填自定义值
@@ -27,6 +29,8 @@ export function createSearchPicker(opts) {
     value = '',
     items = [],
     categories = [],
+    getInitialCategory,
+    onCategoryChange,
     placeholder = '请选择…',
     searchPlaceholder = '输入关键词筛选（空格分隔）…',
     allowCustom = true,
@@ -102,6 +106,11 @@ export function createSearchPicker(opts) {
     pop.style.maxHeight = `${Math.min(popMaxH, Math.max(180, openUp ? rect.top - 16 : spaceBelow))}px`;
 
     let selectedCat = '';
+    if (categories.length && typeof getInitialCategory === 'function') {
+      const init = (getInitialCategory() || '').trim();
+      const matchedCat = categories.find((c) => c.toLowerCase() === init.toLowerCase());
+      selectedCat = matchedCat || '';
+    }
     pop.innerHTML = `
       <div class="picker-head">
         <input class="picker-search" type="text" placeholder="${escapeHtml(searchPlaceholder)}" />
@@ -128,6 +137,7 @@ export function createSearchPicker(opts) {
         pill.onclick = (e) => {
           e.stopPropagation();
           selectedCat = c;
+          onCategoryChange?.(c);
           renderCats();
           renderList();
         };
