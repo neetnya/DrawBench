@@ -1,4 +1,4 @@
-import { listen } from './api.js';
+import { copyText, listen } from './api.js';
 import { Bridge } from './state.js';
 import { mountBatchView } from './views/batch.js';
 import { mountGachaView } from './views/gacha.js';
@@ -134,8 +134,147 @@ function disableNativeAutocomplete() {
   );
 }
 
+function initCustomContextMenu() {
+  let menuEl = null;
+
+  const closeMenu = () => {
+    if (menuEl) {
+      menuEl.remove();
+      menuEl = null;
+    }
+  };
+
+  const isTextInput = (el) => {
+    if (!(el instanceof HTMLElement)) return false;
+    if (el.tagName === 'TEXTAREA') return true;
+    if (el.tagName !== 'INPUT') return false;
+    const t = (el.type || 'text').toLowerCase();
+    return ['text', 'search', 'url', 'email', 'password', 'number', 'tel'].includes(t);
+  };
+
+  const insertAtCursor = (el, text) => {
+    if (typeof el.selectionStart === 'number' && typeof el.selectionEnd === 'number') {
+      const start = el.selectionStart;
+      const end = el.selectionEnd;
+      el.setRangeText(text, start, end, 'end');
+    } else {
+      el.value = (el.value || '') + text;
+    }
+    el.dispatchEvent(new Event('input', { bubbles: true }));
+    el.dispatchEvent(new Event('change', { bubbles: true }));
+  };
+
+  document.addEventListener('contextmenu', (e) => {
+    e.preventDefault();
+    closeMenu();
+
+    const target = e.target;
+    const items = [];
+
+    if (isTextInput(target)) {
+      const editable = !target.readOnly && !target.disabled;
+      const hasSel =
+        typeof target.selectionStart === 'number' &&
+        typeof target.selectionEnd === 'number' &&
+        target.selectionEnd > target.selectionStart;
+      const selectedText = hasSel
+        ? target.value.slice(target.selectionStart, target.selectionEnd)
+        : '';
+
+      if (editable) {
+        items.push({
+          label: '剪切',
+          disabled: !hasSel,
+          action: async () => {
+            if (!hasSel) return;
+            await copyText(selectedText);
+            insertAtCursor(target, '');
+          },
+        });
+      }
+      items.push({
+        label: '复制',
+        disabled: !hasSel,
+        action: async () => {
+          if (hasSel) await copyText(selectedText);
+        },
+      });
+      if (editable) {
+        items.push({
+          label: '粘贴',
+          disabled: false,
+          action: async () => {
+            try {
+              const clip = await navigator.clipboard.readText();
+              if (clip) {
+                target.focus();
+                insertAtCursor(target, clip);
+              }
+            } catch {}
+          },
+        });
+      }
+      items.push({
+        label: '全选',
+        disabled: !target.value,
+        action: () => {
+          target.focus();
+          target.select();
+        },
+      });
+    } else {
+      const selText = window.getSelection?.()?.toString() || '';
+      if (selText.trim()) {
+        items.push({
+          label: '复制',
+          disabled: false,
+          action: () => copyText(selText),
+        });
+      }
+    }
+
+    if (!items.length) return;
+
+    const menu = document.createElement('div');
+    menu.className = 'app-ctx-menu';
+    for (const it of items) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'app-ctx-item';
+      btn.textContent = it.label;
+      btn.disabled = !!it.disabled;
+      btn.onmousedown = (ev) => ev.preventDefault();
+      btn.onclick = async () => {
+        closeMenu();
+        await it.action();
+      };
+      menu.appendChild(btn);
+    }
+
+    document.body.appendChild(menu);
+    const mw = menu.offsetWidth || 120;
+    const mh = menu.offsetHeight || 120;
+    const left = Math.min(e.clientX, window.innerWidth - mw - 8);
+    const top = Math.min(e.clientY, window.innerHeight - mh - 8);
+    menu.style.left = `${Math.max(6, left)}px`;
+    menu.style.top = `${Math.max(6, top)}px`;
+    menuEl = menu;
+  });
+
+  document.addEventListener('mousedown', (e) => {
+    if (menuEl && !menuEl.contains(e.target)) closeMenu();
+  }, true);
+  document.addEventListener('scroll', closeMenu, true);
+  window.addEventListener('blur', closeMenu);
+  window.addEventListener('resize', closeMenu);
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') closeMenu();
+  });
+}
+
 function initShell() {
   disableNativeAutocomplete();
+  initCustomContextMenu();
 
   const navList = document.getElementById('nav-list');
   for (const mod of MODULES) {

@@ -103,25 +103,37 @@ function runModalCloseHooks() {
   }
 }
 
-export function showModal({ title, headerActionsEl, bodyEl, footerEl, width, height, flexBody = false }) {
+export function showModal({
+  title,
+  headerActionsEl,
+  bodyEl,
+  footerEl,
+  width,
+  height,
+  flexBody = false,
+  dialogClass = '',
+  bodyClass = '',
+}) {
   runModalCloseHooks();
   const root = document.getElementById('modal-root');
   root.innerHTML = '';
   const dlg = document.createElement('div');
-  dlg.className = 'modal-dialog';
+  dlg.className = `modal-dialog ${dialogClass}`.trim();
   if (width) dlg.style.width = width;
   if (height) dlg.style.height = height;
 
   const head = document.createElement('div');
   head.className = 'modal-header';
   const titleEl = document.createElement('span');
-  titleEl.className = 'card-title';
+  titleEl.className = 'card-title modal-title';
   titleEl.textContent = title;
+  titleEl.title = title || '';
   head.appendChild(titleEl);
 
   const headRight = document.createElement('div');
   headRight.className = 'row';
   headRight.style.gap = '8px';
+  headRight.style.flexShrink = '0';
   if (headerActionsEl) headRight.appendChild(headerActionsEl);
   const closeBtn = document.createElement('button');
   closeBtn.className = 'btn btn-sm';
@@ -131,7 +143,7 @@ export function showModal({ title, headerActionsEl, bodyEl, footerEl, width, hei
   head.appendChild(headRight);
 
   const body = document.createElement('div');
-  body.className = flexBody ? 'modal-body flex-body' : 'modal-body';
+  body.className = `${flexBody ? 'modal-body flex-body' : 'modal-body'} ${bodyClass}`.trim();
   if (typeof bodyEl === 'string') body.innerHTML = bodyEl;
   else if (bodyEl) body.appendChild(bodyEl);
 
@@ -159,11 +171,28 @@ export function showModal({ title, headerActionsEl, bodyEl, footerEl, width, hei
 
 export function showImageLightbox(src, title = '图片原图预览') {
   if (!src) return;
-  const wrap = document.createElement('div');
-  wrap.style.textAlign = 'center';
-  wrap.innerHTML = `<img class="lightbox-img" src="${escapeHtml(src)}" alt="${escapeHtml(title)}" />`;
-  showModal({ title, bodyEl: wrap, width: 'min(95vw, 1280px)' });
+  const img = document.createElement('img');
+  img.className = 'lightbox-img';
+  img.src = src;
+  img.alt = title;
+  img.title = '点击空白处或按 Esc 关闭';
+  showModal({
+    title,
+    bodyEl: img,
+    flexBody: true,
+    dialogClass: 'lightbox-dialog',
+    bodyClass: 'lightbox-body',
+  });
 }
+
+document.addEventListener('keydown', (e) => {
+  if (e.key !== 'Escape') return;
+  if (document.querySelector('.picker-popover')) return;
+  const root = document.getElementById('modal-root');
+  if (root && !root.classList.contains('hidden')) {
+    closeModal();
+  }
+});
 
 export function closeModal() {
   runModalCloseHooks();

@@ -33,6 +33,7 @@ pub fn run() {
                     let _ = window.with_webview(|webview| unsafe {
                         if let Ok(core) = webview.controller().CoreWebView2() {
                             if let Ok(settings) = core.Settings() {
+                                let _ = settings.SetAreDefaultContextMenusEnabled(false);
                                 if let Ok(settings4) = settings.cast::<ICoreWebView2Settings4>() {
                                     let _ = settings4.SetIsGeneralAutofillEnabled(false);
                                     let _ = settings4.SetIsPasswordAutosaveEnabled(false);
