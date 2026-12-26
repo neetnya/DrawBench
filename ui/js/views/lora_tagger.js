@@ -93,6 +93,7 @@ export function mountLoraTaggerView(root) {
   let globalChipsDirty = false;
   let globalRunTimer = null;
   let singleInputTimer = null;
+  let singleInputPendingIdx = -1;
   let prefixInputTimer = null;
   let globalTextTimer = null;
 
@@ -712,7 +713,7 @@ export function mountLoraTaggerView(root) {
     }, 250);
   }
 
-  function flushPendingTimers() {
+  function cancelPendingTimers() {
     if (globalRunTimer) {
       clearTimeout(globalRunTimer);
       globalRunTimer = null;
@@ -720,6 +721,7 @@ export function mountLoraTaggerView(root) {
     if (singleInputTimer) {
       clearTimeout(singleInputTimer);
       singleInputTimer = null;
+      singleInputPendingIdx = -1;
     }
     if (prefixInputTimer) {
       clearTimeout(prefixInputTimer);
@@ -728,6 +730,44 @@ export function mountLoraTaggerView(root) {
     if (globalTextTimer) {
       clearTimeout(globalTextTimer);
       globalTextTimer = null;
+    }
+  }
+
+  function flushPendingTimers() {
+    let needGlobalPanels = false;
+    let needImageList = false;
+    let editedIdx = -1;
+
+    if (globalRunTimer) {
+      clearTimeout(globalRunTimer);
+      globalRunTimer = null;
+      needGlobalPanels = true;
+    }
+    if (singleInputTimer) {
+      clearTimeout(singleInputTimer);
+      singleInputTimer = null;
+      editedIdx = singleInputPendingIdx;
+      singleInputPendingIdx = -1;
+      needGlobalPanels = true;
+    }
+    if (prefixInputTimer) {
+      clearTimeout(prefixInputTimer);
+      prefixInputTimer = null;
+      needImageList = true;
+    }
+    if (globalTextTimer) {
+      clearTimeout(globalTextTimer);
+      globalTextTimer = null;
+      updateTextDiffHint(aggregateTags());
+    }
+
+    if (needImageList) {
+      renderImageList();
+    } else if (editedIdx >= 0) {
+      updateImageListRow(editedIdx);
+    }
+    if (needGlobalPanels) {
+      renderGlobalPanels({ syncTextarea: true });
     }
   }
 
@@ -795,13 +835,17 @@ export function mountLoraTaggerView(root) {
     }
     try {
       const scanned = await invoke('tagger_lora_scan_folder', { folder: dir });
+      cancelPendingTimers();
       folderPath = dir;
       removedSet.clear();
       globalTextPending = false;
       activeTagFilter = '';
       activeTagFilterLabel = '';
+      let readErrorCount = 0;
       items = scanned.map((r) => {
         const tags = r.tags || [];
+        const readErr = r.readError || null;
+        if (readErr) readErrorCount += 1;
         return {
           path: r.path,
           fileName: r.fileName,
@@ -809,9 +853,9 @@ export function mountLoraTaggerView(root) {
           tags: [...tags],
           savedTags: [...tags],
           origTags: [...tags],
-          state: r.hasTxt ? 'done' : 'pending',
+          state: readErr ? 'failed' : r.hasTxt ? 'done' : 'pending',
           elapsedMs: 0,
-          error: null,
+          error: readErr,
         };
       });
       activeIdx = items.length ? 0 : -1;
@@ -822,8 +866,13 @@ export function mountLoraTaggerView(root) {
       $('#lt-prog-bar').style.width = '0%';
       $('#lt-prog-text').textContent = `0 / ${items.length}`;
       $('#lt-status').textContent = items.length
-        ? `已载入 ${items.length} 张图，可直接精修或点击「开始反推」`
+        ? readErrorCount > 0
+          ? `已载入 ${items.length} 张图（${readErrorCount} 个 .txt 编码/读取异常，已标为失败防覆盖）`
+          : `已载入 ${items.length} 张图，可直接精修或点击「开始反推」`
         : '该文件夹下没有支持的图片文件';
+      if (readErrorCount > 0) {
+        toast(`有 ${readErrorCount} 个已有 .txt 非 UTF-8 或读取失败，已标为失败避免误覆盖`, 'error');
+      }
       refreshAll({ syncSingleTextarea: true, syncGlobalTextarea: true, forceGlobalTextarea: true });
     } catch (err) {
       toast(`扫描文件夹失败：${err}`, 'error');
@@ -870,7 +919,7 @@ export function mountLoraTaggerView(root) {
       $('#lt-status').textContent = String(err);
       toast(String(err), 'error');
     } finally {
-      flushPendingTimers();
+      cancelPendingTimers();
       running = false;
       pendingClearRemovedOnStart = false;
       $('#lt-dot').classList.remove('busy');
@@ -879,6 +928,7 @@ export function mountLoraTaggerView(root) {
   }
 
   async function saveSingleActive() {
+    flushPendingTimers();
     const it = items[activeIdx];
     if (running || !it || it.state !== 'done') return;
     const prefix = $('#lt-prefix').value || '';
@@ -914,6 +964,7 @@ export function mountLoraTaggerView(root) {
   }
 
   async function commitAll() {
+    flushPendingTimers();
     const ready = items.filter((it) => it.state === 'done');
     if (running || !ready.length) return;
     const skipped = items.length - ready.length;
@@ -1110,6 +1161,9 @@ export function mountLoraTaggerView(root) {
         blocked.push(t);
         continue;
       }
+      if (prefixKeys.has(key)) {
+        continue;
+      }
       if (!seen.has(key)) {
         seen.add(key);
         nextTags.push(t);
@@ -1127,8 +1181,10 @@ export function mountLoraTaggerView(root) {
     renderSingleEditor({ syncTextarea: false });
     if (singleInputTimer) clearTimeout(singleInputTimer);
     const editedIdx = activeIdx;
+    singleInputPendingIdx = editedIdx;
     singleInputTimer = setTimeout(() => {
       singleInputTimer = null;
+      singleInputPendingIdx = -1;
       updateImageListRow(editedIdx);
       renderGlobalPanels({ syncTextarea: true });
     }, 140);
