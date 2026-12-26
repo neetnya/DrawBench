@@ -593,6 +593,117 @@ input:focus, select:focus, textarea:focus {
   height: 30px;
 }
 
+/* ==================== LoRA 打标工作台 ==================== */
+.lt-tag-cloud {
+  display: flex;
+  flex-wrap: wrap;
+  align-content: flex-start;
+  gap: 6px;
+}
+
+.lt-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 6px 3px 9px;
+  border-radius: 6px;
+  border: 1px solid var(--line);
+  background: var(--card);
+  color: var(--ink);
+  font-size: 12px;
+  line-height: 1.3;
+  max-width: 100%;
+  transition: border-color 0.12s, background 0.12s;
+}
+
+.lt-chip:hover {
+  border-color: #C3CDE4;
+  background: var(--hover);
+}
+
+.lt-chip.prefix {
+  background: var(--accent-soft);
+  border-color: rgba(79, 107, 237, 0.28);
+  color: var(--accent-deep);
+  padding-right: 9px;
+}
+
+.lt-chip.filtering {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+  color: var(--accent-deep);
+}
+
+.lt-chip.removed {
+  opacity: 0.58;
+  border-color: rgba(225, 87, 76, 0.45);
+  color: var(--danger);
+  background: var(--danger-soft);
+}
+
+.lt-chip.removed .lt-chip-label {
+  text-decoration: line-through;
+}
+
+.lt-chip-btn {
+  border: none;
+  background: transparent;
+  color: inherit;
+  font-family: var(--font-sans);
+  font-size: inherit;
+  padding: 0;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
+
+.lt-chip-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.lt-chip-cnt {
+  font-size: 10.5px;
+  color: var(--muted);
+  flex-shrink: 0;
+}
+
+.lt-chip-act {
+  border: none;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+  font-size: 13px;
+  line-height: 1;
+  padding: 1px 3px;
+  border-radius: 4px;
+  flex-shrink: 0;
+}
+
+.lt-chip-act:hover {
+  color: var(--danger);
+  background: var(--danger-soft);
+}
+
+.lt-chip.removed .lt-chip-act:hover {
+  color: var(--ok);
+  background: var(--ok-soft);
+}
+
+.lt-filter-banner {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 8px;
+  background: var(--accent-soft);
+  border-bottom: 1px solid rgba(79, 107, 237, 0.2);
+  color: var(--accent-deep);
+  font-size: 12px;
+}
+
 /* ==================== 进度条 & 日志 ==================== */
 .progress-track {
   height: 8px;

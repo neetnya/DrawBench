@@ -4,6 +4,7 @@ import { mountBatchView } from './views/batch.js';
 import { mountGachaView } from './views/gacha.js';
 import { mountMetadataView } from './views/metadata.js';
 import { mountTaggerView } from './views/tagger.js';
+import { mountLoraTaggerView } from './views/lora_tagger.js';
 import { mountCollageView } from './views/collage.js';
 import { mountQuickSearchView } from './views/quicksearch.js';
 import { mountSettingsView } from './views/settings.js';
@@ -36,6 +37,13 @@ const MODULES = [
     desc: 'WD14 本地 ONNX 批量反推标签',
     icon: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M20.59 13.41l-7.17 7.17a2 2 0 0 1-2.83 0L2 12V2h10l8.59 8.59a2 2 0 0 1 0 2.82z"></path><line x1="7" y1="7" x2="7.01" y2="7"></line></svg>`,
     mount: mountTaggerView,
+  },
+  {
+    id: 'lora-tagger',
+    title: 'LoRA 打标',
+    desc: 'Anima 训练集打标、单图精修与全局删词（覆盖写入同名 .txt）',
+    icon: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"></path><path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"></path></svg>`,
+    mount: mountLoraTaggerView,
   },
   {
     id: 'collage',
