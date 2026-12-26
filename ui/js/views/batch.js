@@ -31,7 +31,7 @@ export function mountBatchView(root) {
 
   root.innerHTML = `
     <!-- 主体：左（ComfyUI+工作流+LoRA队列）| 中（文/图生图+正向队列）| 右（负向+选项+日志） -->
-    <div style="display:grid; grid-template-columns: 285px minmax(300px, 1fr) 315px; gap: 10px; flex: 1; min-height: 0;">
+    <div style="display:grid; grid-template-columns: minmax(225px, 285px) minmax(260px, 1fr) minmax(245px, 315px); gap: 10px; flex: 1; min-height: 0;">
       <!-- 左栏 -->
       <div class="col">
         <div class="card">

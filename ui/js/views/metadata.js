@@ -27,8 +27,8 @@ export function mountMetadataView(root) {
       <label class="check-label"><input id="m-rec" type="checkbox" checked />包含子目录</label>
     </div>
 
-    <!-- 主体三栏：图片列表（275px）| 预览+基本信息（340px~1fr）| 参数详情（正向/负向/参数表） -->
-    <div style="display:grid; grid-template-columns: 275px minmax(310px, 0.95fr) minmax(360px, 1.15fr); gap: 10px; flex: 1; min-height: 0;">
+    <!-- 主体三栏：图片列表 | 预览+基本信息 | 参数详情（正向/负向/参数表） -->
+    <div style="display:grid; grid-template-columns: minmax(215px, 275px) minmax(250px, 0.95fr) minmax(280px, 1.15fr); gap: 10px; flex: 1; min-height: 0;">
       <!-- 左栏：图片列表 -->
       <div class="card">
         <div class="card-head">

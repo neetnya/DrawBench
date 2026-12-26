@@ -181,11 +181,16 @@ function initCustomContextMenu() {
 
     if (isTextInput(target)) {
       const editable = !target.readOnly && !target.disabled;
-      const hasSel =
-        typeof target.selectionStart === 'number' &&
-        typeof target.selectionEnd === 'number' &&
-        target.selectionEnd > target.selectionStart;
-      const selectedText = hasSel
+      const isNumber =
+        target.tagName === 'INPUT' && (target.type || '').toLowerCase() === 'number';
+      const hasSel = isNumber
+        ? target.value !== ''
+        : typeof target.selectionStart === 'number' &&
+          typeof target.selectionEnd === 'number' &&
+          target.selectionEnd > target.selectionStart;
+      const selectedText = isNumber
+        ? target.value
+        : hasSel
         ? target.value.slice(target.selectionStart, target.selectionEnd)
         : '';
 
@@ -196,7 +201,13 @@ function initCustomContextMenu() {
           action: async () => {
             if (!hasSel) return;
             await copyText(selectedText);
-            insertAtCursor(target, '');
+            if (isNumber) {
+              target.value = '';
+              target.dispatchEvent(new Event('input', { bubbles: true }));
+              target.dispatchEvent(new Event('change', { bubbles: true }));
+            } else {
+              insertAtCursor(target, '');
+            }
           },
         });
       }
@@ -214,8 +225,16 @@ function initCustomContextMenu() {
           action: async () => {
             try {
               const clip = await navigator.clipboard.readText();
-              if (clip) {
-                target.focus();
+              if (!clip) return;
+              target.focus();
+              if (isNumber) {
+                const trimmed = clip.trim();
+                if (/^[+-]?(\d+(\.\d*)?|\.\d+)$/.test(trimmed)) {
+                  target.value = trimmed;
+                  target.dispatchEvent(new Event('input', { bubbles: true }));
+                  target.dispatchEvent(new Event('change', { bubbles: true }));
+                }
+              } else {
                 insertAtCursor(target, clip);
               }
             } catch {}

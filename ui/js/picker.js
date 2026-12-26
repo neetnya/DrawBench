@@ -245,9 +245,17 @@ export function createSearchPicker(opts) {
         closeActivePicker();
       }
     };
+    const onDocKeyDown = (e) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        closeActivePicker();
+      }
+    };
     const onResize = () => closeActivePicker();
     document.addEventListener('mousedown', onDocMouseDown, true);
     document.addEventListener('scroll', onScroll, true);
+    document.addEventListener('keydown', onDocKeyDown, true);
     window.addEventListener('resize', onResize);
 
     activePopover = {
@@ -257,6 +265,7 @@ export function createSearchPicker(opts) {
         pop.remove();
         document.removeEventListener('mousedown', onDocMouseDown, true);
         document.removeEventListener('scroll', onScroll, true);
+        document.removeEventListener('keydown', onDocKeyDown, true);
         window.removeEventListener('resize', onResize);
       },
     };

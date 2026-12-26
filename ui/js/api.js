@@ -206,7 +206,7 @@ export function showImageLightbox(src, title = '图片原图预览') {
 
 document.addEventListener('keydown', (e) => {
   if (e.key !== 'Escape') return;
-  if (document.querySelector('.picker-popover')) return;
+  if (document.querySelector('.picker-popover') || document.querySelector('.app-ctx-menu')) return;
   const root = document.getElementById('modal-root');
   if (root && !root.classList.contains('hidden')) {
     requestCloseModal('escape');

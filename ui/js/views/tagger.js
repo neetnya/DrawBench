@@ -19,6 +19,7 @@ export function mountTaggerView(root) {
   let paused = false;
   let outputReqId = 0;
   let previewPath = '';
+  let runFormatKey = '';
 
   function currentFormatKey() {
     const o = readOptions();
@@ -41,8 +42,8 @@ export function mountTaggerView(root) {
       <button id="t-import-model" class="btn btn-sm">导入模型</button>
     </div>
 
-    <!-- 主体三栏：队列（285px）| 预览+标签（1fr）| 参数侧栏（275px） -->
-    <div style="display:grid; grid-template-columns: 285px minmax(340px, 1fr) 275px; gap: 10px; flex: 1; min-height: 0;">
+    <!-- 主体三栏：队列 | 预览+标签 | 参数侧栏 -->
+    <div style="display:grid; grid-template-columns: minmax(225px, 285px) minmax(265px, 1fr) minmax(230px, 275px); gap: 10px; flex: 1; min-height: 0;">
       <!-- 左栏：队列 -->
       <div class="card">
         <div class="card-head">
@@ -427,6 +428,7 @@ export function mountTaggerView(root) {
     }
 
     await saveSettings();
+    runFormatKey = currentFormatKey();
     running = true;
     paused = false;
     $('#t-dot').classList.add('busy');
@@ -481,7 +483,12 @@ export function mountTaggerView(root) {
           ex.state = 'done';
           ex.tagCount = r.tagCount;
           ex.rawTags = r.tags;
+          ex.copyText = '';
+          ex.copyTextFormatKey = '';
           ex.rating = r.rating;
+          ex.ratingScore = parseFloat(r.ratingScore) || 0;
+          ex.elapsedMs = 0;
+          ex.error = null;
         } else {
           const item = {
             path: r.fullPath,
@@ -595,7 +602,11 @@ export function mountTaggerView(root) {
       it.tagCount = 0;
       it.rawTags = '';
       it.copyText = '';
+      it.copyTextFormatKey = '';
       it.rating = '';
+      it.ratingScore = 0;
+      it.elapsedMs = 0;
+      it.error = null;
     });
     renderQueue();
     refreshActiveOutput();
@@ -660,12 +671,12 @@ export function mountTaggerView(root) {
   $('#t-remove-item').onclick = async () => {
     if (activeIdx < 0 || !queue[activeIdx] || running) return;
     const removed = queue.splice(activeIdx, 1)[0];
-    try {
-      await invoke('tagger_remove_history', { path: removed.path });
-    } catch {}
     activeIdx = Math.min(activeIdx, queue.length - 1);
     renderQueue();
     refreshActiveOutput();
+    try {
+      await invoke('tagger_remove_history', { path: removed.path });
+    } catch {}
   };
 
   listen('tagger:item', (e) => {
@@ -678,7 +689,7 @@ export function mountTaggerView(root) {
         item.tagCount = u.tagCount;
         item.rawTags = u.tags;
         item.copyText = u.copyText;
-        item.copyTextFormatKey = currentFormatKey();
+        item.copyTextFormatKey = runFormatKey || currentFormatKey();
         item.rating = u.rating;
         item.ratingScore = u.ratingScore;
         item.elapsedMs = u.elapsedMs;
