@@ -90,6 +90,11 @@ export function mountLoraTaggerView(root) {
   let running = false;
   let pendingClearRemovedOnStart = false;
   let globalTextPending = false;
+  let globalChipsDirty = false;
+  let globalRunTimer = null;
+  let singleInputTimer = null;
+  let prefixInputTimer = null;
+  let globalTextTimer = null;
 
   root.innerHTML = `
     <!-- 顶部工具条 -->
@@ -109,7 +114,7 @@ export function mountLoraTaggerView(root) {
     </div>
 
     <!-- 主体三栏：左（图片队列）| 中（大图预览 + 单图精修）| 右（全局前缀 + 去重清洗） -->
-    <div style="display:grid; grid-template-columns: 255px minmax(360px, 1.25fr) minmax(320px, 0.95fr); gap: 10px; flex: 1; min-height: 0;">
+    <div style="display:grid; grid-template-columns: minmax(205px, 245px) minmax(275px, 1.25fr) minmax(250px, 0.95fr); gap: 10px; flex: 1; min-height: 0;">
       <!-- 左栏：图片队列 -->
       <div class="card">
         <div class="card-head">
@@ -134,7 +139,7 @@ export function mountLoraTaggerView(root) {
       </div>
 
       <!-- 中栏：大图预览 + 单图标签精修 -->
-      <div style="display:grid; grid-template-rows: 1.15fr 1fr; gap: 10px; min-height: 0;">
+      <div style="display:grid; grid-template-rows: 1.15fr 1fr; gap: 10px; min-height: 0; min-width: 0;">
         <!-- 大图预览 -->
         <div class="card">
           <div class="card-head">
@@ -188,7 +193,7 @@ export function mountLoraTaggerView(root) {
       </div>
 
       <!-- 右栏：全局触发词前缀 + 全局去重清洗 -->
-      <div class="col" style="min-height: 0;">
+      <div class="col" style="min-height: 0; min-width: 0;">
         <div class="card">
           <div class="card-head" style="padding: 7px 12px;">
             <span class="card-title">全局开头触发词前缀</span>
@@ -364,13 +369,68 @@ export function mountLoraTaggerView(root) {
     $('#lt-cur-pos').textContent = pos >= 0 ? `${pos + 1} / ${visible.length}` : '';
   }
 
+  function applyImageRowState(row, it, idx, prefixTokens) {
+    const dirty = isItemDirty(it);
+    const finalCount = buildFinalTags(it.tags, removedSet, prefixTokens).length;
+    const stateColor =
+      it.state === 'failed'
+        ? 'var(--danger)'
+        : it.state === 'running'
+        ? 'var(--accent)'
+        : dirty
+        ? 'var(--warn)'
+        : it.state === 'done'
+        ? 'var(--ok)'
+        : 'var(--muted)';
+    const stateText =
+      it.state === 'failed'
+        ? '失败'
+        : it.state === 'running'
+        ? '推理中'
+        : dirty
+        ? `未保存 · ${finalCount}`
+        : it.state === 'done'
+        ? `${finalCount} 词`
+        : '待反推';
+
+    row.classList.toggle('selected', idx === activeIdx);
+    const subEl = row.querySelector('[data-role="sub"]');
+    if (subEl) subEl.textContent = it.error || it.tags.slice(0, 5).join(', ');
+    const stEl = row.querySelector('[data-role="state"]');
+    if (stEl) {
+      stEl.textContent = stateText;
+      stEl.style.color = stateColor;
+    }
+  }
+
+  function updateImageStat(visibleCount) {
+    const dirtyCount = items.filter(isItemDirty).length;
+    $('#lt-img-stat').textContent = dirtyCount
+      ? `${visibleCount} / ${items.length} 张 · ${dirtyCount} 未保存`
+      : `${visibleCount} / ${items.length} 张`;
+  }
+
+  function updateImageListRow(idx) {
+    if (listFilter !== 'all' || activeTagFilter) {
+      renderImageList();
+      return;
+    }
+    const host = $('#lt-img-list');
+    const row = host.querySelector(`.thumb-item[data-idx="${idx}"]`);
+    const it = items[idx];
+    if (row && it) {
+      applyImageRowState(row, it, idx, getPrefixTokens());
+      updateImageStat(host.querySelectorAll('.thumb-item').length);
+      updateControls();
+    } else {
+      renderImageList();
+    }
+  }
+
   function renderImageList() {
     const host = $('#lt-img-list');
     const visible = getVisibleIndices();
-    const dirtyCount = items.filter(isItemDirty).length;
-    $('#lt-img-stat').textContent = dirtyCount
-      ? `${visible.length} / ${items.length} 张 · ${dirtyCount} 未保存`
-      : `${visible.length} / ${items.length} 张`;
+    updateImageStat(visible.length);
 
     const filterBar = $('#lt-tag-filter-bar');
     if (activeTagFilter) {
@@ -396,43 +456,22 @@ export function mountLoraTaggerView(root) {
     const frag = document.createDocumentFragment();
     for (const idx of visible) {
       const it = items[idx];
-      const dirty = isItemDirty(it);
-      const finalCount = buildFinalTags(it.tags, removedSet, prefixTokens).length;
-      const stateColor =
-        it.state === 'failed'
-          ? 'var(--danger)'
-          : it.state === 'running'
-          ? 'var(--accent)'
-          : dirty
-          ? 'var(--warn)'
-          : it.state === 'done'
-          ? 'var(--ok)'
-          : 'var(--muted)';
-      const stateText =
-        it.state === 'failed'
-          ? '失败'
-          : it.state === 'running'
-          ? '推理中'
-          : dirty
-          ? `未保存 · ${finalCount}`
-          : it.state === 'done'
-          ? `${finalCount} 词`
-          : '待反推';
-
       const row = document.createElement('div');
-      row.className = `thumb-item ${idx === activeIdx ? 'selected' : ''}`;
+      row.className = 'thumb-item';
+      row.dataset.idx = String(idx);
       row.innerHTML = `
         <div class="thumb-box sm">
           <img src="${escapeHtml(fileToSrc(it.path))}" loading="lazy" alt="" />
         </div>
         <div class="col grow" style="gap: 2px; min-width: 0;">
           <div style="font-size: 12px; font-weight: 600; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${escapeHtml(it.fileName)}</div>
-          <div class="sub-text" style="font-size: 11px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${escapeHtml(it.error || it.tags.slice(0, 5).join(', '))}</div>
+          <div data-role="sub" class="sub-text" style="font-size: 11px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;"></div>
         </div>
         <div style="text-align:right; flex-shrink:0;">
-          <div style="font-size: 11px; font-weight: 600; color: ${stateColor};">${stateText}</div>
+          <div data-role="state" style="font-size: 11px; font-weight: 600;"></div>
         </div>
       `;
+      applyImageRowState(row, it, idx, prefixTokens);
       row.onclick = () => selectItem(idx);
       frag.appendChild(row);
     }
@@ -584,7 +623,13 @@ export function mountLoraTaggerView(root) {
       : '（暂无已删标签）';
     updateTextDiffHint(allTags);
 
-    // 全局卡片模式
+    // 全局卡片模式（仅当前处于卡片模式时重建 DOM，否则标记脏待切换时懒渲染）
+    if (globalMode !== 'chips') {
+      globalChipsDirty = true;
+      updateControls();
+      return;
+    }
+    globalChipsDirty = false;
     const host = $('#lt-global-cloud');
     host.innerHTML = '';
     if (!allTags.length) {
@@ -659,9 +704,47 @@ export function mountLoraTaggerView(root) {
     renderGlobalPanels({ syncTextarea: syncGlobalTextarea, forceTextarea: forceGlobalTextarea });
   }
 
+  function scheduleGlobalPanelsDuringRun() {
+    if (globalRunTimer) return;
+    globalRunTimer = setTimeout(() => {
+      globalRunTimer = null;
+      renderGlobalPanels({ syncTextarea: true });
+    }, 250);
+  }
+
+  function flushPendingTimers() {
+    if (globalRunTimer) {
+      clearTimeout(globalRunTimer);
+      globalRunTimer = null;
+    }
+    if (singleInputTimer) {
+      clearTimeout(singleInputTimer);
+      singleInputTimer = null;
+    }
+    if (prefixInputTimer) {
+      clearTimeout(prefixInputTimer);
+      prefixInputTimer = null;
+    }
+    if (globalTextTimer) {
+      clearTimeout(globalTextTimer);
+      globalTextTimer = null;
+    }
+  }
+
   function selectItem(idx) {
+    flushPendingTimers();
+    const prevIdx = activeIdx;
     activeIdx = idx;
-    renderImageList();
+    const host = $('#lt-img-list');
+    const prevRow = host.querySelector(`.thumb-item[data-idx="${prevIdx}"]`);
+    const nextRow = host.querySelector(`.thumb-item[data-idx="${activeIdx}"]`);
+    if (prevRow) prevRow.classList.remove('selected');
+    if (nextRow) nextRow.classList.add('selected');
+    if (!nextRow && items[activeIdx]) {
+      renderImageList();
+    } else {
+      updateControls();
+    }
     renderSingleEditor({ syncTextarea: true });
   }
 
@@ -787,6 +870,7 @@ export function mountLoraTaggerView(root) {
       $('#lt-status').textContent = String(err);
       toast(String(err), 'error');
     } finally {
+      flushPendingTimers();
       running = false;
       pendingClearRemovedOnStart = false;
       $('#lt-dot').classList.remove('busy');
@@ -1040,9 +1124,14 @@ export function mountLoraTaggerView(root) {
     }
     it.tags = nextTags;
     if (it.state !== 'done' && it.tags.length) it.state = 'done';
-    renderImageList();
     renderSingleEditor({ syncTextarea: false });
-    renderGlobalPanels({ syncTextarea: true });
+    if (singleInputTimer) clearTimeout(singleInputTimer);
+    const editedIdx = activeIdx;
+    singleInputTimer = setTimeout(() => {
+      singleInputTimer = null;
+      updateImageListRow(editedIdx);
+      renderGlobalPanels({ syncTextarea: true });
+    }, 140);
   };
 
   $('#lt-single-reset').onclick = () => {
@@ -1055,8 +1144,12 @@ export function mountLoraTaggerView(root) {
 
   // 右栏全局操作
   $('#lt-prefix').oninput = () => {
-    renderImageList();
     renderSingleEditor({ syncTextarea: false });
+    if (prefixInputTimer) clearTimeout(prefixInputTimer);
+    prefixInputTimer = setTimeout(() => {
+      prefixInputTimer = null;
+      renderImageList();
+    }, 140);
   };
 
   const syncGlobalMode = () => {
@@ -1064,6 +1157,9 @@ export function mountLoraTaggerView(root) {
     $('#lt-gm-chips').classList.toggle('btn-primary', globalMode === 'chips');
     $('#lt-global-pane-text').style.display = globalMode === 'text' ? 'flex' : 'none';
     $('#lt-global-pane-chips').style.display = globalMode === 'chips' ? 'flex' : 'none';
+    if (globalMode === 'chips' && globalChipsDirty) {
+      renderGlobalPanels({ syncTextarea: false });
+    }
   };
   $('#lt-gm-text').onclick = () => {
     globalMode = 'text';
@@ -1101,7 +1197,13 @@ export function mountLoraTaggerView(root) {
     toast(`已标记删除 ${removedSet.size} 个标签（保留 ${allTags.length - removedSet.size} 个）`, 'ok');
   };
 
-  $('#lt-global-textarea').oninput = () => updateTextDiffHint(aggregateTags());
+  $('#lt-global-textarea').oninput = () => {
+    if (globalTextTimer) clearTimeout(globalTextTimer);
+    globalTextTimer = setTimeout(() => {
+      globalTextTimer = null;
+      updateTextDiffHint(aggregateTags());
+    }, 140);
+  };
 
   const restoreAllRemoved = () => {
     if (running || !removedSet.size) return;
@@ -1174,11 +1276,11 @@ export function mountLoraTaggerView(root) {
         ? `正在反推：${idx >= 0 ? items[idx].fileName : ''}`
         : `进度 ${u.doneCount} / ${u.totalCount}`;
     if (u.state === 'done' || u.state === 'failed') {
-      renderImageList();
+      if (idx >= 0) updateImageListRow(idx);
       if (idx === activeIdx) renderSingleEditor({ syncTextarea: true });
-      renderGlobalPanels({ syncTextarea: true });
-    } else {
-      renderImageList();
+      scheduleGlobalPanelsDuringRun();
+    } else if (idx >= 0) {
+      updateImageListRow(idx);
     }
   });
 
