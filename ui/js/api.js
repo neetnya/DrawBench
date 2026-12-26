@@ -90,6 +90,7 @@ export function formatBytes(bytes) {
 }
 
 const modalCloseHooks = new Set();
+let activeModalBeforeClose = null;
 
 export function registerModalCloseHook(fn) {
   modalCloseHooks.add(fn);
@@ -103,8 +104,18 @@ function runModalCloseHooks() {
   }
 }
 
+export function requestCloseModal(reason = 'close') {
+  if (typeof activeModalBeforeClose === 'function') {
+    const allowed = activeModalBeforeClose(reason);
+    if (allowed === false) return false;
+  }
+  closeModal();
+  return true;
+}
+
 export function showModal({
   title,
+  titleBadgeEl,
   headerActionsEl,
   bodyEl,
   footerEl,
@@ -113,8 +124,10 @@ export function showModal({
   flexBody = false,
   dialogClass = '',
   bodyClass = '',
+  beforeClose = null,
 }) {
   runModalCloseHooks();
+  activeModalBeforeClose = typeof beforeClose === 'function' ? beforeClose : null;
   const root = document.getElementById('modal-root');
   root.innerHTML = '';
   const dlg = document.createElement('div');
@@ -124,11 +137,17 @@ export function showModal({
 
   const head = document.createElement('div');
   head.className = 'modal-header';
+  const headLeft = document.createElement('div');
+  headLeft.className = 'row';
+  headLeft.style.minWidth = '0';
+  headLeft.style.gap = '8px';
   const titleEl = document.createElement('span');
   titleEl.className = 'card-title modal-title';
   titleEl.textContent = title;
   titleEl.title = title || '';
-  head.appendChild(titleEl);
+  headLeft.appendChild(titleEl);
+  if (titleBadgeEl) headLeft.appendChild(titleBadgeEl);
+  head.appendChild(headLeft);
 
   const headRight = document.createElement('div');
   headRight.className = 'row';
@@ -138,7 +157,7 @@ export function showModal({
   const closeBtn = document.createElement('button');
   closeBtn.className = 'btn btn-sm';
   closeBtn.textContent = '关闭';
-  closeBtn.onclick = closeModal;
+  closeBtn.onclick = () => requestCloseModal('header');
   headRight.appendChild(closeBtn);
   head.appendChild(headRight);
 
@@ -164,7 +183,7 @@ export function showModal({
     downOnBackdrop = e.target === root;
   };
   root.onclick = (e) => {
-    if (downOnBackdrop && e.target === root) closeModal();
+    if (downOnBackdrop && e.target === root) requestCloseModal('backdrop');
     downOnBackdrop = false;
   };
 }
@@ -190,11 +209,12 @@ document.addEventListener('keydown', (e) => {
   if (document.querySelector('.picker-popover')) return;
   const root = document.getElementById('modal-root');
   if (root && !root.classList.contains('hidden')) {
-    closeModal();
+    requestCloseModal('escape');
   }
 });
 
 export function closeModal() {
+  activeModalBeforeClose = null;
   runModalCloseHooks();
   document.querySelectorAll('.picker-popover').forEach((el) => el.remove());
   document.querySelectorAll('.picker-trigger.open').forEach((el) => el.classList.remove('open'));

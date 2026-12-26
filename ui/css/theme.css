@@ -515,6 +515,84 @@ input:focus, select:focus, textarea:focus {
   color: var(--accent-deep);
 }
 
+.badge-warn {
+  background: #FFF4E5;
+  color: var(--warn);
+}
+
+.text-warn {
+  color: var(--warn) !important;
+  font-weight: 600;
+}
+
+.lora-queue-info {
+  height: 34px;
+  padding: 0 11px;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  overflow: hidden;
+  flex: none;
+}
+
+.lora-queue-info-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+
+.cat-manager-panel {
+  background: var(--card-head);
+  border-bottom: 1px solid var(--line-soft);
+  padding: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.cat-chip-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  max-height: 92px;
+  overflow-y: auto;
+}
+
+.cat-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 6px 2px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background: var(--card);
+  color: var(--ink);
+  font-size: 11.5px;
+}
+
+.cat-chip-del {
+  border: none;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+  font-size: 13px;
+  line-height: 1;
+  padding: 0 2px;
+  border-radius: 50%;
+}
+
+.cat-chip-del:hover {
+  color: var(--danger);
+  background: var(--danger-soft);
+}
+
+.btn-icon {
+  min-width: 28px;
+  padding: 0 6px;
+  height: 30px;
+}
+
 /* ==================== 进度条 & 日志 ==================== */
 .progress-track {
   height: 8px;

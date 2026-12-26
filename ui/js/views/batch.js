@@ -64,13 +64,13 @@ export function mountBatchView(root) {
         <div class="card">
           <div class="card-head">
             <span class="card-title">LoRA 队列</span>
-            <div class="row">
-              <button id="batch-lora-queue-pick" class="btn btn-sm">选择 LoRA…</button>
-              <button id="batch-lora-queue-clear" class="btn btn-sm" style="display:none">清空</button>
+            <div class="row" style="gap: 6px;">
+              <button id="batch-lora-queue-pick" class="btn btn-sm">选择…</button>
+              <button id="batch-lora-queue-clear" class="btn btn-sm" disabled>清空</button>
             </div>
           </div>
-          <div id="batch-lora-queue-info" class="card-body sub-text" style="padding: 7px 11px;">
-            未启用（按工作流自身挂载运行）
+          <div id="batch-lora-queue-info" class="lora-queue-info sub-text">
+            <span class="lora-queue-info-text">未启用（按工作流自身挂载运行）</span>
           </div>
         </div>
       </div>
@@ -216,16 +216,22 @@ export function mountBatchView(root) {
     }
     const loraMultFinal = Math.max(1, queuedLoras.length);
     $('#batch-plan-text').textContent = `预计提交 ${wfs.length * prompts.length * count * loraMultFinal * imgMult} 张`;
-    $('#batch-lora-queue-pick').disabled = !canLoraQueue;
-    $('#batch-lora-queue-clear').style.display = queuedLoras.length ? '' : 'none';
-    $('#batch-lora-queue-pick').textContent = queuedLoras.length
-      ? `选择 LoRA（${queuedLoras.length}）`
-      : '选择 LoRA…';
-    $('#batch-lora-queue-info').textContent = queuedLoras.length
-      ? queuedLoras.join(' · ')
-      : canLoraQueue
-      ? '未启用（按工作流自身挂载运行）'
-      : '仅勾选单一架构工作流时可用';
+    $('#batch-lora-queue-pick').disabled = !canLoraQueue || loraModalLoading;
+    $('#batch-lora-queue-clear').disabled = !queuedLoras.length;
+    if (!loraModalLoading) {
+      $('#batch-lora-queue-pick').textContent = '选择…';
+    }
+    const infoEl = $('#batch-lora-queue-info');
+    if (queuedLoras.length) {
+      infoEl.innerHTML = `<span class="badge badge-accent">已选 ${queuedLoras.length} 个</span><span class="lora-queue-info-text">将依次单独出图</span>`;
+      infoEl.title = queuedLoras.join('\n');
+    } else if (canLoraQueue) {
+      infoEl.innerHTML = `<span class="lora-queue-info-text">未启用（按工作流自身挂载运行）</span>`;
+      infoEl.title = '';
+    } else {
+      infoEl.innerHTML = `<span class="lora-queue-info-text">仅勾选单一架构工作流时可用</span>`;
+      infoEl.title = '';
+    }
   }
 
   function renderWorkflowList() {
@@ -407,18 +413,18 @@ export function mountBatchView(root) {
     if (!wfs.length) return;
     loraModalLoading = true;
     const pickBtn = $('#batch-lora-queue-pick');
-    const prevText = pickBtn.textContent;
     pickBtn.disabled = true;
     pickBtn.textContent = '加载中…';
     let serverNames = [];
+    let serverOk = false;
     const mode = wfs[0].loaderMode;
     try {
       const baseUrl = $('#batch-url').value.trim() || 'http://127.0.0.1:8188';
       serverNames = await invoke('batch_fetch_loras', { baseUrl, mode });
+      serverOk = true;
     } catch {
     } finally {
       loraModalLoading = false;
-      pickBtn.textContent = prevText;
       updatePlan();
     }
     const localNames = (settings.loraProfiles || []).map((p) => p.loraName).filter(Boolean);
@@ -439,25 +445,68 @@ export function mountBatchView(root) {
     const allNames = (prefMatches.length ? prefMatches : filteredArch).sort((a, b) =>
       a.localeCompare(b, undefined, { sensitivity: 'base' })
     );
+    const profileMap = new Map(
+      (settings.loraProfiles || []).map((p) => [(p.loraName || '').trim().toLowerCase(), p])
+    );
     const selected = new Set(queuedLoras);
     let activeCat = Bridge.resolveLoraCategory(settings.loraCategories || []);
+    let onlySelected = false;
+    let currentFiltered = [];
 
     const wrap = document.createElement('div');
     wrap.className = 'col grow';
     wrap.style.minHeight = '0';
     wrap.innerHTML = `
-      <input id="lq-search" type="text" placeholder="搜索 LoRA 名称、别名或分类（空格分隔）…" />
+      <div class="row" style="gap: 6px;">
+        <input id="lq-search" class="grow" type="text" placeholder="搜索 LoRA 名称、别名、分类或触发词（空格分隔）…" />
+        <button id="lq-search-clear" class="btn btn-sm" style="display:none;" title="清空搜索">清空</button>
+      </div>
+      <div class="row-wrap" style="gap: 6px;">
+        <button id="lq-sel-all" class="btn btn-sm">全选当前</button>
+        <button id="lq-sel-clear" class="btn btn-sm">清空已选</button>
+        <button id="lq-only-sel" class="btn btn-sm">仅看已选</button>
+        <span class="grow"></span>
+        <span id="lq-stat" class="sub-text"></span>
+      </div>
       <div id="lq-cats" class="picker-cats"></div>
       <div id="lq-list" class="list-box grow scroll-stable"></div>
     `;
     const listEl = wrap.querySelector('#lq-list');
     const searchEl = wrap.querySelector('#lq-search');
+    const searchClearBtn = wrap.querySelector('#lq-search-clear');
+    const selAllBtn = wrap.querySelector('#lq-sel-all');
+    const selClearBtn = wrap.querySelector('#lq-sel-clear');
+    const onlySelBtn = wrap.querySelector('#lq-only-sel');
+    const statEl = wrap.querySelector('#lq-stat');
     const catsEl = wrap.querySelector('#lq-cats');
+
+    const foot = document.createElement('div');
+    foot.className = 'row grow';
+    foot.innerHTML = `
+      <span id="lq-foot-summary" class="sub-text grow"></span>
+      <button id="lq-ok" class="btn btn-primary" style="padding: 5px 18px;">确定</button>
+    `;
+    const footSummaryEl = foot.querySelector('#lq-foot-summary');
+    const okBtn = foot.querySelector('#lq-ok');
+
+    const updateCounters = () => {
+      statEl.textContent = `已选 ${selected.size} / 当前 ${currentFiltered.length} 项`;
+      selClearBtn.disabled = selected.size === 0;
+      selAllBtn.disabled = currentFiltered.length === 0;
+      onlySelBtn.classList.toggle('btn-soft', onlySelected);
+      footSummaryEl.textContent = selected.size
+        ? `已选 ${selected.size} 个 LoRA · 预计队列倍率 ×${selected.size}`
+        : '未选择 LoRA（确定后按工作流自身挂载运行）';
+    };
 
     const renderCats = () => {
       catsEl.innerHTML = '';
       const cats = ['', ...(settings.loraCategories || [])];
-      if (cats.length <= 1) return;
+      if (cats.length <= 1) {
+        catsEl.style.display = 'none';
+        return;
+      }
+      catsEl.style.display = '';
       for (const c of cats) {
         const pill = document.createElement('button');
         pill.type = 'button';
@@ -474,56 +523,111 @@ export function mountBatchView(root) {
     };
 
     const render = () => {
-      const tokens = searchEl.value.trim().toLowerCase().split(/\s+/).filter(Boolean);
+      const rawQuery = searchEl.value.trim();
+      searchClearBtn.style.display = rawQuery ? '' : 'none';
+      const tokens = rawQuery.toLowerCase().split(/\s+/).filter(Boolean);
+      currentFiltered = [];
       listEl.innerHTML = '';
+
       for (const name of allNames) {
-        const prof = (settings.loraProfiles || []).find(
-          (p) => p.loraName.toLowerCase() === name.toLowerCase()
-        );
-        const alias = prof?.alias || '';
-        const cat = prof?.category || '';
+        const isSel = selected.has(name);
+        if (onlySelected && !isSel) continue;
+        const prof = profileMap.get(name.toLowerCase());
+        const alias = prof?.alias?.trim() || '';
+        const cat = prof?.category?.trim() || '';
+        const trigger = prof?.triggerWords?.trim() || '';
         if (activeCat && cat.toLowerCase() !== activeCat.toLowerCase()) continue;
-        const hay = `${name} ${alias} ${cat}`.toLowerCase();
+        const hay = `${name} ${alias} ${cat} ${trigger}`.toLowerCase();
         if (!tokens.every((t) => hay.includes(t))) continue;
+        currentFiltered.push(name);
+
+        const defWeight =
+          prof?.defaultStrengthModel ??
+          (name.toLowerCase().includes('illustrious') ? 0.8 : 1.0);
         const row = document.createElement('label');
-        row.className = 'list-item';
+        row.className = `list-item ${isSel ? 'selected' : ''}`;
         row.innerHTML = `
-          <input type="checkbox" ${selected.has(name) ? 'checked' : ''} style="accent-color:var(--accent);" />
+          <input type="checkbox" ${isSel ? 'checked' : ''} style="accent-color:var(--accent);" />
           <div class="col grow" style="gap:1px; min-width:0;">
             <span style="font-weight:${alias ? '600' : '400'}; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${escapeHtml(alias || name)}</span>
             ${alias ? `<span class="sub-text mono" style="font-size:11px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${escapeHtml(name)}</span>` : ''}
           </div>
+          <span class="badge" title="队列默认模型权重">${escapeHtml(String(defWeight))}</span>
+          ${trigger ? `<span class="badge badge-ok" title="触发词：${escapeHtml(trigger)}">触发词</span>` : ''}
           ${cat ? `<span class="badge">${escapeHtml(cat)}</span>` : ''}
         `;
         row.querySelector('input').onchange = (e) => {
-          if (e.target.checked) selected.add(name);
-          else selected.delete(name);
+          if (e.target.checked) {
+            selected.add(name);
+            row.classList.add('selected');
+          } else {
+            selected.delete(name);
+            row.classList.remove('selected');
+            if (onlySelected) {
+              render();
+              return;
+            }
+          }
+          updateCounters();
         };
         listEl.appendChild(row);
       }
-    };
-    searchEl.oninput = render;
-    renderCats();
-    render();
 
-    const foot = document.createElement('div');
-    const okBtn = document.createElement('button');
-    okBtn.className = 'btn btn-primary';
-    okBtn.textContent = '确定';
+      if (!currentFiltered.length) {
+        const empty = document.createElement('div');
+        empty.className = 'preview-placeholder';
+        if (!allNames.length) {
+          empty.textContent = serverOk
+            ? '当前架构下未找到可用的 LoRA'
+            : '未连接到 ComfyUI 且本地 LoRA 库为空，请先启动 ComfyUI 或在全局 LoRA 库中添加';
+        } else if (onlySelected) {
+          empty.textContent = '当前筛选下没有已勾选的 LoRA';
+        } else {
+          empty.textContent = '没有匹配的 LoRA，试试调整关键词或分类筛选';
+        }
+        listEl.appendChild(empty);
+      }
+
+      updateCounters();
+    };
+
+    searchEl.oninput = render;
+    searchClearBtn.onclick = () => {
+      searchEl.value = '';
+      render();
+      searchEl.focus();
+    };
+    selAllBtn.onclick = () => {
+      for (const name of currentFiltered) selected.add(name);
+      render();
+    };
+    selClearBtn.onclick = () => {
+      selected.clear();
+      render();
+    };
+    onlySelBtn.onclick = () => {
+      onlySelected = !onlySelected;
+      render();
+    };
+
     okBtn.onclick = () => {
       queuedLoras = Array.from(selected);
       updatePlan();
       closeModal();
     };
-    foot.appendChild(okBtn);
+
+    renderCats();
+    render();
+
     showModal({
       title: '选择 LoRA 队列（每个 LoRA 分别出图）',
       bodyEl: wrap,
       footerEl: foot,
-      width: '660px',
-      height: 'min(560px, 84vh)',
+      width: '680px',
+      height: 'min(580px, 84vh)',
       flexBody: true,
     });
+    searchEl.focus();
   }
 
   // ==================== 事件绑定 ====================

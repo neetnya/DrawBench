@@ -1,4 +1,4 @@
-import { closeModal, escapeHtml, invoke, openDialog, showModal, toast } from '../api.js';
+import { closeModal, escapeHtml, invoke, openDialog, requestCloseModal, showModal, toast } from '../api.js';
 import { closeActivePicker, createSearchPicker } from '../picker.js';
 import { Bridge } from '../state.js';
 
@@ -81,6 +81,14 @@ export function openWorkflowConfigModal({
   const draftWorkflows = JSON.parse(JSON.stringify(settings.workflows || []));
   const draftProfiles = JSON.parse(JSON.stringify(settings.loraProfiles || []));
   const draftCategories = [...(settings.loraCategories || [])];
+  const getSnapshot = () =>
+    JSON.stringify({
+      workflows: draftWorkflows,
+      loraProfiles: draftProfiles,
+      loraCategories: draftCategories,
+    });
+  const initialSnapshot = getSnapshot();
+  const isDirty = () => getSnapshot() !== initialSnapshot;
 
   let activeTab = initialTab; // 'workflows' | 'loras'
   let selectedWfIdx = draftWorkflows.length ? 0 : -1;
@@ -89,8 +97,18 @@ export function openWorkflowConfigModal({
   let modelExpanded = false;
   let promptExpanded = false;
   let samplingExpanded = false;
+  let catManagerOpen = false;
   let globalSearch = '';
   let globalCatFilter = Bridge.resolveLoraCategory(draftCategories, { allowNone: true }) || '__all__';
+
+  const dirtyBadge = document.createElement('span');
+  dirtyBadge.className = 'badge badge-warn';
+  dirtyBadge.textContent = '未保存';
+  dirtyBadge.style.display = 'none';
+
+  const syncDirtyUi = () => {
+    dirtyBadge.style.display = isDirty() ? '' : 'none';
+  };
 
   function findProfile(loraName) {
     const key = (loraName || '').trim().toLowerCase();
@@ -228,6 +246,14 @@ export function openWorkflowConfigModal({
                 <select id="gl-cat-filter" style="width: 96px;"></select>
               </div>
             </div>
+            <div id="gl-cat-panel" class="cat-manager-panel" style="display:none;">
+              <div class="row" style="gap: 5px;">
+                <input id="gl-cat-input" class="grow" type="text" placeholder="输入新分类，回车添加…" style="height: 26px; font-size: 12px;" />
+                <button id="gl-cat-add" class="btn btn-sm btn-primary">添加</button>
+                <button id="gl-cat-close" class="btn btn-sm">收起</button>
+              </div>
+              <div id="gl-cat-chips" class="cat-chip-list"></div>
+            </div>
             <div id="gl-list" class="card-body scroll-stable" style="padding: 4px;"></div>
           </div>
 
@@ -292,6 +318,7 @@ export function openWorkflowConfigModal({
 
     const w = draftWorkflows[selectedWfIdx];
     const isCkpt = w.loaderMode === 'Checkpoint';
+    const isModelMissing = () => (isCkpt ? !(w.checkpointName || '').trim() : !(w.unetName || '').trim());
     const formatModelSummary = () =>
       isCkpt
         ? `Checkpoint · ${w.checkpointName || '(未选)'}`
@@ -305,7 +332,7 @@ export function openWorkflowConfigModal({
     const activeLoraCount = (w.loras || []).filter((l) => l.enabled !== false && l.loraName).length;
 
     ed.innerHTML = `
-      <!-- 1. 常用核心参数：名称 / 前缀 + 宽 / 高 / 步数 / CFG -->
+      <!-- 1. 常用核心参数：名称 / 前缀 + 宽 / 互换 / 高 / 步数 / CFG -->
       <div class="card">
         <div class="card-body col" style="padding: 10px 12px; gap: 8px;">
           <div class="form-grid-4" style="--label-w: 64px;">
@@ -314,9 +341,10 @@ export function openWorkflowConfigModal({
             <span class="field-label">保存前缀</span>
             <input data-k="filenamePrefix" type="text" value="${escapeHtml(w.filenamePrefix)}" />
           </div>
-          <div style="display:grid; grid-template-columns: 64px minmax(0,1fr) 38px minmax(0,1fr) 38px minmax(0,1fr) 36px minmax(0,1fr); gap: 8px 10px; align-items: center;">
+          <div style="display:grid; grid-template-columns: 64px minmax(0,1fr) auto 38px minmax(0,1fr) 38px minmax(0,1fr) 36px minmax(0,1fr); gap: 8px 8px; align-items: center;">
             <span class="field-label" style="text-align:right;">宽度</span>
             <input data-k="width" type="number" step="64" value="${w.width}" style="width:100%; min-width:0;" />
+            <button id="wf-swap-wh" type="button" class="btn btn-icon" title="互换宽高">⇄</button>
             <span class="field-label" style="text-align:right;">高度</span>
             <input data-k="height" type="number" step="64" value="${w.height}" style="width:100%; min-width:0;" />
             <span class="field-label" style="text-align:right;">步数</span>
@@ -351,7 +379,7 @@ export function openWorkflowConfigModal({
             <span class="collapse-caret">▶</span>
             <span class="card-title">底模架构与模型</span>
           </div>
-          <span id="wf-model-summary" class="sub-text mono" style="overflow:hidden; text-overflow:ellipsis; white-space:nowrap; min-width:0; text-align:right;">${escapeHtml(formatModelSummary())}</span>
+          <span id="wf-model-summary" class="sub-text mono ${isModelMissing() ? 'text-warn' : ''}" style="overflow:hidden; text-overflow:ellipsis; white-space:nowrap; min-width:0; text-align:right;">${escapeHtml(formatModelSummary())}</span>
         </summary>
         <div class="collapse-body">
           <div class="form-grid-4" style="--label-w: 72px;">
@@ -435,7 +463,10 @@ export function openWorkflowConfigModal({
 
     const updateModelSummary = () => {
       const el = ed.querySelector('#wf-model-summary');
-      if (el) el.textContent = formatModelSummary();
+      if (el) {
+        el.textContent = formatModelSummary();
+        el.classList.toggle('text-warn', isModelMissing());
+      }
     };
     const updatePromptSummary = () => {
       const el = ed.querySelector('#wf-prompt-summary');
@@ -451,6 +482,17 @@ export function openWorkflowConfigModal({
         const cnt = (w.loras || []).filter((l) => l.enabled !== false && l.loraName).length;
         el.textContent = `${cnt} 已启用`;
       }
+    };
+
+    ed.querySelector('#wf-swap-wh').onclick = () => {
+      const tmp = w.width;
+      w.width = w.height;
+      w.height = tmp;
+      const wIn = ed.querySelector('[data-k="width"]');
+      const hIn = ed.querySelector('[data-k="height"]');
+      if (wIn) wIn.value = w.width;
+      if (hIn) hIn.value = w.height;
+      syncDirtyUi();
     };
 
     // 绑定普通输入框
@@ -469,6 +511,7 @@ export function openWorkflowConfigModal({
         if (key === 'loaderMode') renderWfEditor();
         if (key === 'positiveTemplate') updatePromptSummary();
         if (key === 'denoise') updateSamplingSummary();
+        syncDirtyUi();
       };
       if (el.tagName === 'SELECT') {
         el.onchange = sync;
@@ -487,6 +530,7 @@ export function openWorkflowConfigModal({
           onChange: (val) => {
             w.checkpointName = val;
             updateModelSummary();
+            syncDirtyUi();
           },
         })
       );
@@ -499,6 +543,7 @@ export function openWorkflowConfigModal({
           onChange: (val) => {
             w.unetName = val;
             updateModelSummary();
+            syncDirtyUi();
           },
         })
       );
@@ -507,7 +552,10 @@ export function openWorkflowConfigModal({
           value: w.weightDtype || 'default',
           items: catalog.weightDtypes || FALLBACK_CATALOG.weightDtypes,
           placeholder: 'default',
-          onChange: (val) => (w.weightDtype = val),
+          onChange: (val) => {
+            w.weightDtype = val;
+            syncDirtyUi();
+          },
         })
       );
       ed.querySelector('#slot-clip').appendChild(
@@ -515,7 +563,10 @@ export function openWorkflowConfigModal({
           value: w.clipName,
           items: allKnownClips(),
           placeholder: '选择 CLIP 模型…',
-          onChange: (val) => (w.clipName = val),
+          onChange: (val) => {
+            w.clipName = val;
+            syncDirtyUi();
+          },
         })
       );
       ed.querySelector('#slot-cliptype').appendChild(
@@ -523,7 +574,10 @@ export function openWorkflowConfigModal({
           value: w.clipType || 'stable_diffusion',
           items: catalog.clipTypes || FALLBACK_CATALOG.clipTypes,
           placeholder: 'stable_diffusion',
-          onChange: (val) => (w.clipType = val),
+          onChange: (val) => {
+            w.clipType = val;
+            syncDirtyUi();
+          },
         })
       );
       ed.querySelector('#slot-vae').appendChild(
@@ -531,7 +585,10 @@ export function openWorkflowConfigModal({
           value: w.vaeName,
           items: allKnownVaes(),
           placeholder: '选择 VAE 模型…',
-          onChange: (val) => (w.vaeName = val),
+          onChange: (val) => {
+            w.vaeName = val;
+            syncDirtyUi();
+          },
         })
       );
     }
@@ -544,6 +601,7 @@ export function openWorkflowConfigModal({
         onChange: (val) => {
           w.samplerName = val;
           updateSamplingSummary();
+          syncDirtyUi();
         },
       })
     );
@@ -555,6 +613,7 @@ export function openWorkflowConfigModal({
         onChange: (val) => {
           w.scheduler = val;
           updateSamplingSummary();
+          syncDirtyUi();
         },
       })
     );
@@ -578,7 +637,9 @@ export function openWorkflowConfigModal({
 
         const topRow = document.createElement('div');
         topRow.style.display = 'grid';
-        topRow.style.gridTemplateColumns = 'auto minmax(0, 1fr) auto 58px auto 58px auto';
+        topRow.style.gridTemplateColumns = isCkpt
+          ? 'auto minmax(0, 1fr) auto 58px auto 58px auto'
+          : 'auto minmax(0, 1fr) auto 58px auto';
         topRow.style.gap = '6px';
         topRow.style.alignItems = 'center';
 
@@ -590,6 +651,7 @@ export function openWorkflowConfigModal({
           l.enabled = chk.checked;
           updateLoraBadge();
           renderWfList();
+          syncDirtyUi();
         };
 
         const smLabel = document.createElement('span');
@@ -599,7 +661,10 @@ export function openWorkflowConfigModal({
         smIn.type = 'number';
         smIn.step = '0.05';
         smIn.value = l.strengthModel;
-        smIn.oninput = () => (l.strengthModel = parseFloat(smIn.value) || 0);
+        smIn.oninput = () => {
+          l.strengthModel = parseFloat(smIn.value) || 0;
+          syncDirtyUi();
+        };
 
         const scLabel = document.createElement('span');
         scLabel.className = 'sub-text';
@@ -608,8 +673,10 @@ export function openWorkflowConfigModal({
         scIn.type = 'number';
         scIn.step = '0.05';
         scIn.value = l.strengthClip;
-        scIn.disabled = !isCkpt;
-        scIn.oninput = () => (l.strengthClip = parseFloat(scIn.value) || 0);
+        scIn.oninput = () => {
+          l.strengthClip = parseFloat(scIn.value) || 0;
+          syncDirtyUi();
+        };
 
         const rmBtn = document.createElement('button');
         rmBtn.className = 'btn btn-sm';
@@ -620,6 +687,7 @@ export function openWorkflowConfigModal({
           updateLoraBadge();
           renderWfList();
           renderLoras();
+          syncDirtyUi();
         };
 
         // 触发词行（实时联动全局 LoRA 库）
@@ -639,6 +707,7 @@ export function openWorkflowConfigModal({
         trigIn.oninput = () => {
           const prof = ensureProfile(l.loraName);
           if (prof) prof.triggerWords = trigIn.value;
+          syncDirtyUi();
         };
         trigRow.append(trigLabel, trigIn);
 
@@ -663,10 +732,15 @@ export function openWorkflowConfigModal({
             }
             updateLoraBadge();
             renderWfList();
+            syncDirtyUi();
           },
         });
 
-        topRow.append(chk, picker, smLabel, smIn, scLabel, scIn, rmBtn);
+        if (isCkpt) {
+          topRow.append(chk, picker, smLabel, smIn, scLabel, scIn, rmBtn);
+        } else {
+          topRow.append(chk, picker, smLabel, smIn, rmBtn);
+        }
         card.append(topRow, trigRow);
         loraHost.appendChild(card);
       });
@@ -684,6 +758,7 @@ export function openWorkflowConfigModal({
       const defStr = isCkpt ? 0.8 : 1.0;
       w.loras.push({ enabled: true, loraName: '', strengthModel: defStr, strengthClip: defStr });
       renderLoras();
+      syncDirtyUi();
     };
   }
 
@@ -714,6 +789,7 @@ export function openWorkflowConfigModal({
     selectedWfIdx = draftWorkflows.length - 1;
     renderWfList();
     renderWfEditor();
+    syncDirtyUi();
   };
 
   $('#wf-dup').onclick = () => {
@@ -725,6 +801,7 @@ export function openWorkflowConfigModal({
     selectedWfIdx += 1;
     renderWfList();
     renderWfEditor();
+    syncDirtyUi();
   };
 
   $('#wf-del').onclick = () => {
@@ -733,6 +810,7 @@ export function openWorkflowConfigModal({
     selectedWfIdx = Math.min(selectedWfIdx, draftWorkflows.length - 1);
     renderWfList();
     renderWfEditor();
+    syncDirtyUi();
   };
 
   $('#wf-up').onclick = () => {
@@ -743,6 +821,7 @@ export function openWorkflowConfigModal({
       ];
       selectedWfIdx -= 1;
       renderWfList();
+      syncDirtyUi();
     }
   };
 
@@ -754,6 +833,7 @@ export function openWorkflowConfigModal({
       ];
       selectedWfIdx += 1;
       renderWfList();
+      syncDirtyUi();
     }
   };
 
@@ -769,6 +849,7 @@ export function openWorkflowConfigModal({
       selectedWfIdx = draftWorkflows.length - 1;
       renderWfList();
       renderWfEditor();
+      syncDirtyUi();
       toast(`已导入工作流「${wf.name}」`, 'ok');
     } catch (err) {
       toast(`导入失败：${err}`, 'error');
@@ -939,6 +1020,7 @@ export function openWorkflowConfigModal({
             p.loraName = trimmed;
             renderGlList();
             renderGlEditor();
+            syncDirtyUi();
           }
         },
       })
@@ -967,25 +1049,31 @@ export function openWorkflowConfigModal({
       }
       renderGlList();
       renderGlEditor();
+      syncDirtyUi();
       toast('已更新路径并同步到全部引用工作流', 'ok');
     };
 
     ed.querySelector('#gl-alias').oninput = (e) => {
       p.alias = e.target.value;
       renderGlList();
+      syncDirtyUi();
     };
     ed.querySelector('#gl-cat').onchange = (e) => {
       p.category = e.target.value;
       renderGlList();
+      syncDirtyUi();
     };
     ed.querySelector('#gl-sm').oninput = (e) => {
       p.defaultStrengthModel = parseFloat(e.target.value) || 0;
+      syncDirtyUi();
     };
     ed.querySelector('#gl-sc').oninput = (e) => {
       p.defaultStrengthClip = parseFloat(e.target.value) || 0;
+      syncDirtyUi();
     };
     ed.querySelector('#gl-trigger').oninput = (e) => {
       p.triggerWords = e.target.value;
+      syncDirtyUi();
     };
   }
 
@@ -1011,6 +1099,7 @@ export function openWorkflowConfigModal({
     selectedLoraIdx = 0;
     renderGlList();
     renderGlEditor();
+    syncDirtyUi();
   };
 
   $('#gl-del').onclick = () => {
@@ -1019,30 +1108,98 @@ export function openWorkflowConfigModal({
     selectedLoraIdx = Math.min(selectedLoraIdx, draftProfiles.length - 1);
     renderGlList();
     renderGlEditor();
+    syncDirtyUi();
   };
 
-  $('#gl-cats').onclick = () => {
-    const input = window.prompt(
-      '请输入分类列表（用中文或英文逗号分隔）：',
-      draftCategories.join(', ')
-    );
-    if (input === null) return;
-    const next = uniqSorted(input.split(/[,，]/));
+  // 内联分类管理面板（替代原生 window.prompt）
+  const catPanelEl = $('#gl-cat-panel');
+  const catInputEl = $('#gl-cat-input');
+  const catChipsEl = $('#gl-cat-chips');
+
+  function renderCatChips() {
+    catChipsEl.innerHTML = '';
+    if (!draftCategories.length) {
+      catChipsEl.innerHTML = `<span class="sub-text" style="font-size:11.5px;">暂无分类，在上方输入名称后按回车添加</span>`;
+      return;
+    }
+    for (const cat of draftCategories) {
+      const chip = document.createElement('span');
+      chip.className = 'cat-chip';
+      chip.innerHTML = `<span>${escapeHtml(cat)}</span><button type="button" class="cat-chip-del" title="删除分类「${escapeHtml(cat)}」">×</button>`;
+      chip.querySelector('button').onclick = () => {
+        const idx = draftCategories.findIndex((c) => c.toLowerCase() === cat.toLowerCase());
+        if (idx >= 0) {
+          draftCategories.splice(idx, 1);
+          renderCatChips();
+          renderGlCategoryFilter();
+          renderGlList();
+          renderGlEditor();
+          syncDirtyUi();
+        }
+      };
+      catChipsEl.appendChild(chip);
+    }
+  }
+
+  function addCategoriesFromInput() {
+    const raw = catInputEl.value.trim();
+    if (!raw) return;
+    const parts = raw
+      .split(/[,，]/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (!parts.length) return;
+    const next = uniqSorted([...draftCategories, ...parts]);
     draftCategories.length = 0;
     draftCategories.push(...next);
+    catInputEl.value = '';
+    renderCatChips();
     renderGlCategoryFilter();
     renderGlList();
     renderGlEditor();
+    syncDirtyUi();
+    catInputEl.focus();
+  }
+
+  function setCatManagerOpen(open) {
+    catManagerOpen = open;
+    catPanelEl.style.display = open ? '' : 'none';
+    $('#gl-cats').classList.toggle('btn-soft', open);
+    if (open) {
+      renderCatChips();
+      catInputEl.focus();
+    }
+  }
+
+  $('#gl-cats').onclick = () => setCatManagerOpen(!catManagerOpen);
+  $('#gl-cat-close').onclick = () => setCatManagerOpen(false);
+  $('#gl-cat-add').onclick = addCategoriesFromInput;
+  catInputEl.onkeydown = (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      addCategoriesFromInput();
+    }
   };
 
   // ==================== ComfyUI /object_info 同步 ====================
+  const headerActions = document.createElement('div');
+  headerActions.className = 'row';
+  headerActions.style.gap = '6px';
+
+  const syncBadge = document.createElement('span');
+  syncBadge.className = 'badge';
+  syncBadge.textContent = cachedCatalog ? `已缓存 · ${(cachedCatalog.loras || []).length} LoRA` : '同步中…';
+
   const syncBtn = document.createElement('button');
   syncBtn.className = 'btn btn-sm';
   syncBtn.textContent = '刷新 ComfyUI 模型列表';
+  headerActions.append(syncBadge, syncBtn);
 
   async function syncCatalog(manual = false) {
     syncBtn.disabled = true;
     syncBtn.textContent = '同步中…';
+    syncBadge.className = 'badge';
+    syncBadge.textContent = '同步中…';
     try {
       const resp = await invoke('batch_fetch_object_info', { baseUrl });
       if (!wrap.isConnected) return;
@@ -1050,6 +1207,10 @@ export function openWorkflowConfigModal({
       if (resp.ok && resp.catalog) {
         catalog = resp.catalog;
         onCatalogUpdated?.(catalog);
+        const loraCount = (catalog.loras || []).length;
+        syncBadge.className = 'badge badge-ok';
+        syncBadge.textContent = `已同步 · ${loraCount} LoRA`;
+        syncBadge.title = resp.message || '';
         const ae = document.activeElement;
         const editing =
           !manual &&
@@ -1059,11 +1220,18 @@ export function openWorkflowConfigModal({
           if (activeTab === 'workflows') renderWfEditor();
           else renderGlEditor();
         }
+      } else {
+        syncBadge.className = 'badge badge-danger';
+        syncBadge.textContent = '未连接';
+        syncBadge.title = resp.message || 'ComfyUI 未响应';
       }
       if (manual) toast(resp.message || '已刷新 ComfyUI 模型列表', resp.ok ? 'ok' : 'error');
     } catch (err) {
       if (!wrap.isConnected) return;
       syncBtn.title = `未连接 ComfyUI：${err}`;
+      syncBadge.className = 'badge badge-danger';
+      syncBadge.textContent = '未连接';
+      syncBadge.title = String(err);
       if (manual) toast(`未连接 ComfyUI：${err}`, 'error');
     } finally {
       if (wrap.isConnected) {
@@ -1078,11 +1246,28 @@ export function openWorkflowConfigModal({
   const foot = document.createElement('div');
   foot.className = 'row grow';
   foot.innerHTML = `
-    <span class="sub-text grow">提示：工作流移除 LoRA 仅解除挂载，不会删除全局触发词与别名。</span>
-    <button id="wc-cancel" class="btn">取消</button>
-    <button id="wc-save" class="btn btn-primary" style="padding: 5px 18px;">保存并关闭</button>
+    <div id="wc-foot-normal" class="row grow">
+      <span class="sub-text grow">提示：工作流移除 LoRA 仅解除挂载，不会删除全局触发词与别名。</span>
+      <button id="wc-cancel" class="btn">取消</button>
+      <button id="wc-save" class="btn btn-primary" style="padding: 5px 18px;">保存并关闭</button>
+    </div>
+    <div id="wc-foot-confirm" class="row grow" style="display:none;">
+      <span class="text-warn grow">当前有未保存的修改，确定放弃并关闭吗？</span>
+      <button id="wc-keep-edit" class="btn">继续编辑</button>
+      <button id="wc-discard" class="btn btn-danger">放弃修改</button>
+    </div>
   `;
-  foot.querySelector('#wc-cancel').onclick = closeModal;
+  const footNormal = foot.querySelector('#wc-foot-normal');
+  const footConfirm = foot.querySelector('#wc-foot-confirm');
+
+  const showDiscardConfirm = (show) => {
+    footNormal.style.display = show ? 'none' : '';
+    footConfirm.style.display = show ? '' : 'none';
+  };
+
+  foot.querySelector('#wc-cancel').onclick = () => requestCloseModal('cancel');
+  foot.querySelector('#wc-keep-edit').onclick = () => showDiscardConfirm(false);
+  foot.querySelector('#wc-discard').onclick = () => closeModal();
   foot.querySelector('#wc-save').onclick = async () => {
     closeActivePicker();
     await onSaved({
@@ -1095,12 +1280,22 @@ export function openWorkflowConfigModal({
 
   showModal({
     title: '工作流 API 与全局 LoRA 配置',
-    headerActionsEl: syncBtn,
+    titleBadgeEl: dirtyBadge,
+    headerActionsEl: headerActions,
     bodyEl: wrap,
     footerEl: foot,
     width: 'min(1020px, 95vw)',
     height: 'min(720px, 90vh)',
     flexBody: true,
+    beforeClose: (reason) => {
+      if (!isDirty()) return true;
+      if (reason === 'backdrop') {
+        toast('有未保存的修改，请点击「保存并关闭」或「取消」');
+        return false;
+      }
+      showDiscardConfirm(true);
+      return false;
+    },
   });
 
   switchTab(activeTab);
