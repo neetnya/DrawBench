@@ -179,7 +179,7 @@ pub async fn fetch_catalog(base_url: &str) -> ObjectInfoResponse {
     }
 }
 
-pub async fn fetch_lora_options(base_url: &str, model_only: bool) -> Vec<String> {
+pub async fn fetch_lora_options(base_url: &str, model_only: bool) -> Result<Vec<String>, String> {
     let normalized = ComfyClient::normalize(base_url);
     let http = Client::builder()
         .timeout(Duration::from_secs(8))
@@ -190,8 +190,10 @@ pub async fn fetch_lora_options(base_url: &str, model_only: bool) -> Vec<String>
     } else {
         "LoraLoader"
     };
-    let doc = fetch_node_json(&http, &normalized, cls).await;
-    extract_node_options(doc.as_ref(), cls, "lora_name")
+    let doc = fetch_node_json(&http, &normalized, cls)
+        .await
+        .ok_or_else(|| format!("未能从 {normalized} 读取 LoRA 列表，请确认 ComfyUI 已启动。"))?;
+    Ok(extract_node_options(Some(&doc), cls, "lora_name"))
 }
 
 async fn fetch_node_json(http: &Client, base_url: &str, node_class: &str) -> Option<Value> {

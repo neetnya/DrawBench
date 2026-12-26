@@ -130,7 +130,7 @@ export function mountBatchView(root) {
             <button id="batch-clear-neg" class="btn btn-sm">清空</button>
           </div>
           <div class="card-body" style="padding: 8px;">
-            <textarea id="batch-neg" class="mono" rows="4" style="resize:none;" placeholder="留空则沿用工作流默认负面词"></textarea>
+            <textarea id="batch-neg" class="mono" rows="4" style="resize:none;" placeholder="留空沿用工作流默认负面词；填写后将与模板合并（或替换 Negative Prompt 占位符）"></textarea>
           </div>
         </div>
 
@@ -328,8 +328,8 @@ export function mountBatchView(root) {
     }
   }
 
-  async function saveSettings() {
-    if (!settings) return;
+  async function saveSettings({ throwOnError = false } = {}) {
+    if (!settings) return false;
     settings.comfyBaseUrl = $('#batch-url').value.trim() || 'http://127.0.0.1:8188';
     const px = parseInt($('#batch-i2i-pixels').value, 10);
     if (px > 0) settings.img2imgMaxPixels = px;
@@ -338,15 +338,24 @@ export function mountBatchView(root) {
     const dn = parseFloat($('#batch-i2i-denoise').value);
     if (!Number.isNaN(dn)) settings.img2imgDenoise = Math.min(1, Math.max(0, dn));
     settings.loraTriggerWords = {};
-    const p = invoke('batch_save_settings', { settings })
-      .then((saved) => {
+    const snapshot = JSON.parse(JSON.stringify(settings));
+    let saveError = null;
+    const nextSave = pendingSave.then(async () => {
+      try {
+        const saved = await invoke('batch_save_settings', { settings: snapshot });
         settings = saved;
-      })
-      .catch((err) => {
+      } catch (err) {
+        saveError = err;
         toast(`保存批量设置失败：${err}`, 'error');
-      });
-    pendingSave = p;
-    await p;
+      }
+    });
+    pendingSave = nextSave;
+    await nextSave;
+    if (saveError) {
+      if (throwOnError) throw saveError;
+      return false;
+    }
+    return true;
   }
 
   async function loadSettings() {
@@ -384,6 +393,10 @@ export function mountBatchView(root) {
 
   // ==================== 工作流与全局 LoRA 配置窗口（双页签） ====================
   function openConfigWindow(initialTab = 'workflows') {
+    if (!settings) {
+      toast('配置正在加载，请稍候…');
+      return;
+    }
     const baseUrl = $('#batch-url').value.trim() || 'http://127.0.0.1:8188';
     openWorkflowConfigModal({
       settings,
@@ -394,12 +407,24 @@ export function mountBatchView(root) {
         catalog = nextCat;
       },
       onSaved: async ({ workflows, loraProfiles, loraCategories }) => {
+        const prev = {
+          workflows: settings.workflows,
+          loraProfiles: settings.loraProfiles,
+          loraCategories: settings.loraCategories,
+        };
         settings.workflows = workflows;
         settings.loraProfiles = loraProfiles;
         settings.loraCategories = loraCategories;
         settings.loraTriggerWords = {};
+        try {
+          await saveSettings({ throwOnError: true });
+        } catch (err) {
+          settings.workflows = prev.workflows;
+          settings.loraProfiles = prev.loraProfiles;
+          settings.loraCategories = prev.loraCategories;
+          throw err;
+        }
         queuedLoras = [];
-        await saveSettings();
         renderWorkflowList();
         toast('工作流与全局 LoRA 配置已保存', 'ok');
       },
@@ -408,9 +433,10 @@ export function mountBatchView(root) {
 
   // ==================== LoRA 队列选择弹窗 ====================
   async function openLoraQueueModal() {
-    if (loraModalLoading) return;
+    if (loraModalLoading || !settings) return;
     const wfs = getSelectedWorkflows();
     if (!wfs.length) return;
+    const initialIdsKey = wfs.map((w) => w.id.toLowerCase()).sort().join(',');
     loraModalLoading = true;
     const pickBtn = $('#batch-lora-queue-pick');
     pickBtn.disabled = true;
@@ -426,6 +452,19 @@ export function mountBatchView(root) {
     } finally {
       loraModalLoading = false;
       updatePlan();
+    }
+    // 异步返回后校验界面/弹窗/工作流是否已变化，避免覆盖用户已打开的配置弹窗或错配架构
+    const modalRoot = document.getElementById('modal-root');
+    if (
+      !root.classList.contains('active') ||
+      (modalRoot && !modalRoot.classList.contains('hidden'))
+    ) {
+      return;
+    }
+    const latestWfs = getSelectedWorkflows();
+    const latestIdsKey = latestWfs.map((w) => w.id.toLowerCase()).sort().join(',');
+    if (!latestWfs.length || latestIdsKey !== initialIdsKey || latestWfs[0].loaderMode !== mode) {
+      return;
     }
     const localNames = (settings.loraProfiles || []).map((p) => p.loraName).filter(Boolean);
     const preferred = mode === 'Checkpoint' ? 'illustrious' : 'anima';
@@ -675,6 +714,7 @@ export function mountBatchView(root) {
   };
 
   $('#batch-wf-all').onclick = async () => {
+    if (!settings) return;
     settings.enabledWorkflows = settings.workflows.map((w) => w.id);
     settings.hasSavedSelection = true;
     queuedLoras = [];
@@ -682,6 +722,7 @@ export function mountBatchView(root) {
     renderWorkflowList();
   };
   $('#batch-wf-none').onclick = async () => {
+    if (!settings) return;
     settings.enabledWorkflows = [];
     settings.hasSavedSelection = true;
     queuedLoras = [];
@@ -700,6 +741,10 @@ export function mountBatchView(root) {
 
   $('#batch-run').onclick = async () => {
     if (running) return;
+    if (!settings) {
+      toast('配置正在加载，请稍候…');
+      return;
+    }
     await saveSettings();
     const prompts = ($('#batch-pos').value || '')
       .split(/\r?\n/)

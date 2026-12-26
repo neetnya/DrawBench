@@ -100,6 +100,8 @@ export function openWorkflowConfigModal({
   let catManagerOpen = false;
   let globalSearch = '';
   let globalCatFilter = Bridge.resolveLoraCategory(draftCategories, { allowNone: true }) || '__all__';
+  let pendingCatalogRender = false;
+  const renameTargetByProfile = new WeakMap();
 
   const dirtyBadge = document.createElement('span');
   dirtyBadge.className = 'badge badge-warn';
@@ -422,7 +424,7 @@ export function openWorkflowConfigModal({
         <div class="collapse-body col" style="gap: 6px;">
           <span class="sub-text">正向模板（可含 Positive Prompt 占位符，留空则直接用主界面队列词）</span>
           <textarea data-k="positiveTemplate" class="mono" rows="3">${escapeHtml(w.positiveTemplate)}</textarea>
-          <span class="sub-text">负面模板（主界面负面词留空时使用此项）</span>
+          <span class="sub-text">负面模板（可含 Negative Prompt 占位符；主界面留空时直接使用，填写后会与之合并）</span>
           <textarea data-k="negativeTemplate" class="mono" rows="2">${escapeHtml(w.negativeTemplate)}</textarea>
         </div>
       </details>
@@ -939,7 +941,7 @@ export function openWorkflowConfigModal({
 
     const p = draftProfiles[selectedLoraIdx];
     const refs = countWorkflowRefs(p.loraName);
-    let renameTarget = p.loraName;
+    let renameTarget = renameTargetByProfile.has(p) ? renameTargetByProfile.get(p) : p.loraName;
 
     ed.innerHTML = `
       <div class="card">
@@ -1007,6 +1009,7 @@ export function openWorkflowConfigModal({
         placeholder: '选择或输入新的 LoRA 路径…',
         onChange: (val) => {
           renameTarget = val;
+          renameTargetByProfile.set(p, val);
           // 新增空白条目时直接填入路径，避免忘记点「改名并同步工作流」导致保存时丢失
           if (!(p.loraName || '').trim() && (val || '').trim()) {
             const trimmed = val.trim();
@@ -1018,6 +1021,7 @@ export function openWorkflowConfigModal({
               return;
             }
             p.loraName = trimmed;
+            renameTargetByProfile.delete(p);
             renderGlList();
             renderGlEditor();
             syncDirtyUi();
@@ -1038,6 +1042,7 @@ export function openWorkflowConfigModal({
       }
       const old = (p.loraName || '').trim();
       p.loraName = next;
+      renameTargetByProfile.delete(p);
       if (old) {
         for (const wf of draftWorkflows) {
           for (const l of wf.loras || []) {
@@ -1079,19 +1084,35 @@ export function openWorkflowConfigModal({
 
   $('#gl-search').oninput = (e) => {
     globalSearch = e.target.value;
+    const vis = getFilteredProfileIndices();
+    if (vis.length && !vis.includes(selectedLoraIdx)) {
+      selectedLoraIdx = vis[0];
+      renderGlEditor();
+    }
     renderGlList();
   };
   $('#gl-cat-filter').onchange = (e) => {
     globalCatFilter = e.target.value;
     Bridge.setLoraCategoryFilter(globalCatFilter === '__all__' ? '' : globalCatFilter);
+    const vis = getFilteredProfileIndices();
+    if (vis.length && !vis.includes(selectedLoraIdx)) {
+      selectedLoraIdx = vis[0];
+      renderGlEditor();
+    }
     renderGlList();
   };
 
   $('#gl-add').onclick = () => {
+    const initialCat =
+      globalCatFilter !== '__all__' && globalCatFilter !== '__none__' ? globalCatFilter : '';
+    if (globalSearch.trim()) {
+      globalSearch = '';
+      $('#gl-search').value = '';
+    }
     draftProfiles.unshift({
       loraName: '',
       alias: '新 LoRA',
-      category: '',
+      category: initialCat,
       triggerWords: '',
       defaultStrengthModel: 1.0,
       defaultStrengthClip: 1.0,
@@ -1103,9 +1124,15 @@ export function openWorkflowConfigModal({
   };
 
   $('#gl-del').onclick = () => {
-    if (selectedLoraIdx < 0) return;
+    const vis = getFilteredProfileIndices();
+    if (selectedLoraIdx < 0 || !vis.includes(selectedLoraIdx)) {
+      toast('请先在当前列表中选中要删除的 LoRA', 'error');
+      return;
+    }
+    const visPos = vis.indexOf(selectedLoraIdx);
     draftProfiles.splice(selectedLoraIdx, 1);
-    selectedLoraIdx = Math.min(selectedLoraIdx, draftProfiles.length - 1);
+    const nextVis = getFilteredProfileIndices();
+    selectedLoraIdx = nextVis.length ? nextVis[Math.min(visPos, nextVis.length - 1)] : -1;
     renderGlList();
     renderGlEditor();
     syncDirtyUi();
@@ -1130,6 +1157,11 @@ export function openWorkflowConfigModal({
         const idx = draftCategories.findIndex((c) => c.toLowerCase() === cat.toLowerCase());
         if (idx >= 0) {
           draftCategories.splice(idx, 1);
+          for (const prof of draftProfiles) {
+            if ((prof.category || '').trim().toLowerCase() === cat.toLowerCase()) {
+              prof.category = '';
+            }
+          }
           renderCatChips();
           renderGlCategoryFilter();
           renderGlList();
@@ -1217,8 +1249,11 @@ export function openWorkflowConfigModal({
           (document.querySelector('.picker-popover') ||
             (ae && wrap.contains(ae) && ['INPUT', 'TEXTAREA', 'SELECT'].includes(ae.tagName)));
         if (!editing) {
+          pendingCatalogRender = false;
           if (activeTab === 'workflows') renderWfEditor();
           else renderGlEditor();
+        } else {
+          pendingCatalogRender = true;
         }
       } else {
         syncBadge.className = 'badge badge-danger';
@@ -1240,6 +1275,22 @@ export function openWorkflowConfigModal({
       }
     }
   }
+
+  wrap.addEventListener('focusout', () => {
+    if (!pendingCatalogRender) return;
+    setTimeout(() => {
+      if (!pendingCatalogRender || !wrap.isConnected) return;
+      const ae = document.activeElement;
+      const stillEditing =
+        document.querySelector('.picker-popover') ||
+        (ae && wrap.contains(ae) && ['INPUT', 'TEXTAREA', 'SELECT'].includes(ae.tagName));
+      if (!stillEditing) {
+        pendingCatalogRender = false;
+        if (activeTab === 'workflows') renderWfEditor();
+        else renderGlEditor();
+      }
+    }, 0);
+  });
 
   syncBtn.onclick = () => syncCatalog(true);
 
@@ -1268,14 +1319,21 @@ export function openWorkflowConfigModal({
   foot.querySelector('#wc-cancel').onclick = () => requestCloseModal('cancel');
   foot.querySelector('#wc-keep-edit').onclick = () => showDiscardConfirm(false);
   foot.querySelector('#wc-discard').onclick = () => closeModal();
-  foot.querySelector('#wc-save').onclick = async () => {
+  const saveBtn = foot.querySelector('#wc-save');
+  saveBtn.onclick = async () => {
+    if (saveBtn.disabled) return;
     closeActivePicker();
-    await onSaved({
-      workflows: draftWorkflows,
-      loraProfiles: draftProfiles.filter((p) => (p.loraName || '').trim()),
-      loraCategories: draftCategories,
-    });
-    closeModal();
+    saveBtn.disabled = true;
+    try {
+      await onSaved({
+        workflows: draftWorkflows,
+        loraProfiles: draftProfiles.filter((p) => (p.loraName || '').trim()),
+        loraCategories: draftCategories,
+      });
+      closeModal();
+    } catch {
+      if (wrap.isConnected) saveBtn.disabled = false;
+    }
   };
 
   showModal({

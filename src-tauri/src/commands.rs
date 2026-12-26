@@ -156,10 +156,10 @@ pub async fn batch_fetch_object_info(base_url: String) -> ObjectInfoResponse {
 pub async fn batch_fetch_loras(
     base_url: String,
     mode: WorkflowLoaderMode,
-) -> Vec<String> {
+) -> Result<Vec<String>, String> {
     let model_only = mode == WorkflowLoaderMode::UnetSplit;
-    let raw = fetch_lora_options(&base_url, model_only).await;
-    filter_loras_by_architecture(&raw, mode)
+    let raw = fetch_lora_options(&base_url, model_only).await?;
+    Ok(filter_loras_by_architecture(&raw, mode))
 }
 
 #[tauri::command]
