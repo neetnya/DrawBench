@@ -90,8 +90,10 @@ fn read_caption_file(txt_path: &Path) -> Result<String, String> {
             return Err("UTF-16LE .txt 字节长度异常，已跳过以防覆写原文件".into());
         }
         let units: Vec<u16> = payload
-            .chunks_exact(2)
-            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_le_bytes(*c))
             .collect();
         return String::from_utf16(&units)
             .map_err(|_| "UTF-16LE .txt 解码失败，已跳过以防覆写原文件".into());
@@ -102,8 +104,10 @@ fn read_caption_file(txt_path: &Path) -> Result<String, String> {
             return Err("UTF-16BE .txt 字节长度异常，已跳过以防覆写原文件".into());
         }
         let units: Vec<u16> = payload
-            .chunks_exact(2)
-            .map(|c| u16::from_be_bytes([c[0], c[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_be_bytes(*c))
             .collect();
         return String::from_utf16(&units)
             .map_err(|_| "UTF-16BE .txt 解码失败，已跳过以防覆写原文件".into());

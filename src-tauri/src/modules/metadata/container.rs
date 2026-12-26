@@ -48,8 +48,7 @@ fn read_png<R: Read + Seek>(file: &mut R, file_len: u64) -> BTreeMap<String, Str
     }
 
     let mut hdr = [0u8; 8];
-    loop {
-        let Ok(chunk_start) = file.stream_position() else { break };
+    while let Ok(chunk_start) = file.stream_position() {
         if chunk_start + 12 > file_len {
             break;
         }
@@ -163,8 +162,7 @@ fn read_webp<R: Read + Seek>(file: &mut R, file_len: u64) -> BTreeMap<String, St
     }
 
     let mut hdr = [0u8; 8];
-    loop {
-        let Ok(pos) = file.stream_position() else { break };
+    while let Ok(pos) = file.stream_position() {
         if pos + 8 > file_len || file.read_exact(&mut hdr).is_err() {
             break;
         }

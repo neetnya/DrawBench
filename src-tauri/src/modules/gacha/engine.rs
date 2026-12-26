@@ -143,9 +143,10 @@ impl CompiledBank {
     }
 }
 
-fn bank_cache() -> &'static Mutex<HashMap<PathBuf, (SystemTime, Arc<CompiledBank>)>> {
-    static CACHE: OnceLock<Mutex<HashMap<PathBuf, (SystemTime, Arc<CompiledBank>)>>> =
-        OnceLock::new();
+type BankCacheMap = HashMap<PathBuf, (SystemTime, Arc<CompiledBank>)>;
+
+fn bank_cache() -> &'static Mutex<BankCacheMap> {
+    static CACHE: OnceLock<Mutex<BankCacheMap>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 

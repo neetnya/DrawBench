@@ -2,16 +2,11 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use uuid::Uuid;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum WorkflowLoaderMode {
+    #[default]
     Checkpoint,
     UnetSplit,
-}
-
-impl Default for WorkflowLoaderMode {
-    fn default() -> Self {
-        Self::Checkpoint
-    }
 }
 
 fn default_one_f64() -> f64 {
@@ -354,5 +349,26 @@ pub fn filter_loras_by_architecture(paths: &[String], mode: WorkflowLoaderMode) 
         matches
     } else {
         candidates
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalize_clamps_img2img_limits_and_dedupes_categories() {
+        let mut s = BatchSettings {
+            img2img_max_pixels: i64::MAX,
+            img2img_max_long_edge: 999_999,
+            img2img_denoise: f64::NAN,
+            lora_categories: vec!["Style".into(), "style".into(), "".into()],
+            ..Default::default()
+        };
+        s.normalize();
+        assert_eq!(s.img2img_max_pixels, 64_000_000);
+        assert_eq!(s.img2img_max_long_edge, 16_384);
+        assert!((s.img2img_denoise - 0.45).abs() < 1e-9);
+        assert_eq!(s.lora_categories, vec!["Style"]);
     }
 }

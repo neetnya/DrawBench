@@ -54,15 +54,30 @@ fn resolve_app_dir() -> PathBuf {
         .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")))
 }
 
-/// 在系统文件管理器中打开目录（不存在则先创建）。
+/// 在系统文件管理器中打开目录（仅允许本地路径；若尚不存在且父目录存在则创建）。
 pub fn open_dir_in_explorer(dir: &Path) -> Result<(), String> {
     let raw = dir.to_string_lossy();
-    if raw.trim().is_empty() {
-        return Err("目录路径为空。".into());
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return Err("目录路径为空或无效。".into());
+    }
+    if (trimmed.starts_with(r"\\") && !trimmed.starts_with(r"\\?\"))
+        || trimmed.starts_with(r"\\?\UNC\")
+        || trimmed.starts_with("//")
+    {
+        return Err("出于安全限制，不支持直接打开网络 UNC 路径。".into());
     }
 
-    if let Err(e) = std::fs::create_dir_all(dir) {
-        return Err(format!("创建目录失败（{}）：{}", dir.display(), e));
+    if !dir.exists() {
+        let parent_ok = dir.parent().is_some_and(|p| p.as_os_str().is_empty() || p.is_dir());
+        if !parent_ok {
+            return Err(format!("目标目录及其父目录均不存在：{}", dir.display()));
+        }
+        if let Err(e) = std::fs::create_dir(dir) {
+            return Err(format!("创建目录失败（{}）：{}", dir.display(), e));
+        }
+    } else if !dir.is_dir() {
+        return Err(format!("目标路径不是有效目录：{}", dir.display()));
     }
 
     #[cfg(target_os = "windows")]

@@ -195,3 +195,24 @@ pub fn prepare_img2img(
 
     Ok(PreparedImageInput { plan, png_bytes })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn plan_resize_handles_extreme_max_pixels_without_div_zero_or_overflow() {
+        let info = ImageInputInfo {
+            width: 1000,
+            height: 1,
+            orientation: 1,
+        };
+        // 曾经在 max_pixels = 2^32 且 height = 1 时因 u64->u32 截断为 0 导致除零 panic
+        let plan = plan_resize(&info, 4_294_967_296, u32::MAX, 64).unwrap();
+        assert_eq!(plan.width, 1000);
+        assert_eq!(plan.height, 1);
+        assert_eq!(plan.padded_width, 1024);
+        assert_eq!(plan.padded_height, 64);
+        assert!(plan.needs_crop);
+    }
+}

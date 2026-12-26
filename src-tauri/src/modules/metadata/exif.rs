@@ -260,7 +260,7 @@ fn read_user_comment(data: &[u8], little_endian: bool) -> String {
             // A1111/piexif 常写入无 BOM 的 UTF-16BE，即使 TIFF 头是小端也按高低字节零值分布推断字节序
             let mut even_zeros = 0usize;
             let mut odd_zeros = 0usize;
-            for c in payload.chunks_exact(2).take(128) {
+            for c in payload.as_chunks::<2>().0.iter().take(128) {
                 if c[0] == 0 && c[1] != 0 {
                     even_zeros += 1;
                 } else if c[1] == 0 && c[0] != 0 {
@@ -277,12 +277,14 @@ fn read_user_comment(data: &[u8], little_endian: bool) -> String {
             (inferred_le, payload)
         };
         let units: Vec<u16> = slice
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|c| {
                 if le {
-                    u16::from_le_bytes([c[0], c[1]])
+                    u16::from_le_bytes(*c)
                 } else {
-                    u16::from_be_bytes([c[0], c[1]])
+                    u16::from_be_bytes(*c)
                 }
             })
             .collect();

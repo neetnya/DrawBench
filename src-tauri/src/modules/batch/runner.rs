@@ -272,7 +272,9 @@ pub async fn run_batch(
     'outer: for wf in &effective_workflows {
         for (p_idx, prompt) in prompts.iter().enumerate() {
             for i2i in &prepared_i2i {
-                for round_idx in 0..count_per_prompt {
+                for (round_idx, &locked_seed) in
+                    prompt_seeds[p_idx].iter().enumerate().take(count_per_prompt)
+                {
                     if cancel.is_cancelled() {
                         break 'outer;
                     }
@@ -280,7 +282,7 @@ pub async fn run_batch(
                     let current_seed = if let Some(fs) = req.fixed_seed {
                         fs
                     } else if req.global_lock_seed || req.lock_seed {
-                        prompt_seeds[p_idx][round_idx]
+                        locked_seed
                     } else {
                         random_seed()
                     };

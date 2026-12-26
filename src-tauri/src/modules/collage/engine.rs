@@ -12,7 +12,7 @@ use regex::Regex;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::BufWriter;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use walkdir::WalkDir;
@@ -131,6 +131,15 @@ pub fn run_collage_blocking(
             let mut seen = HashSet::new();
             for name in &req.selected_models {
                 if !seen.insert(name.clone()) {
+                    continue;
+                }
+                let mut comps = Path::new(name).components();
+                let is_single_normal = matches!(
+                    (comps.next(), comps.next()),
+                    (Some(Component::Normal(_)), None)
+                );
+                if !is_single_normal {
+                    emit_log(format!("[WARN] 非法模型子目录名，已跳过：{name}"));
                     continue;
                 }
                 let cand = base.join(name);
@@ -589,11 +598,12 @@ pub fn run_collage_blocking(
                         continue;
                     }
                     let name = entry.file_name().to_string_lossy().to_string();
-                    if re.is_match(&name) && !generated.contains(&canonical_or_raw(&p)) {
-                        if fs::remove_file(&p).is_ok() {
-                            removed += 1;
-                            emit_log(format!("[INFO] 已删除旧图：{name}"));
-                        }
+                    if re.is_match(&name)
+                        && !generated.contains(&canonical_or_raw(&p))
+                        && fs::remove_file(&p).is_ok()
+                    {
+                        removed += 1;
+                        emit_log(format!("[INFO] 已删除旧图：{name}"));
                     }
                 }
             }
@@ -632,6 +642,7 @@ pub fn run_collage_blocking(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn paste_cell(
     sheet: &mut RgbImage,
     image_path: Option<&Path>,

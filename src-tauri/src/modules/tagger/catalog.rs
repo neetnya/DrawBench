@@ -50,7 +50,7 @@ pub fn scan_models(models_dir: &Path) -> Vec<ModelInfo> {
         });
     }
 
-    list.sort_by(|a, b| b.onnx_size.cmp(&a.onnx_size));
+    list.sort_by_key(|a| std::cmp::Reverse(a.onnx_size));
     list
 }
 

@@ -378,3 +378,60 @@ fn split_csv(line: &str) -> Vec<String> {
     cells.push(cur);
     cells
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::modules::tagger::models::{TagCategory, TagHit, TagResult};
+
+    #[test]
+    fn parse_csv_records_preserves_multiline_quoted_fields() {
+        let csv = "文件名,目录,标签数,评级,评级分,标签\r\n\"a.png\",\"C:\\dir\",2,general,0.9500,\"1girl,\nblue_hair\"\r\n";
+        let records = parse_csv_records(csv);
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[1][0], "a.png");
+        assert_eq!(records[1][5], "1girl,\nblue_hair");
+    }
+
+    #[test]
+    fn result_writer_write_reload_and_remove() {
+        let dir = std::env::temp_dir().join(format!(
+            "drawbench_results_test_{}_{}",
+            std::process::id(),
+            Uuid::new_v4().simple()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let csv_path = dir.join("results.csv");
+        let img = dir.join("test.png");
+        let writer = ResultWriter::new(csv_path.clone());
+        let res = TagResult {
+            tags: vec![
+                TagHit {
+                    name: "1girl".into(),
+                    score: 0.99,
+                    category: TagCategory::General,
+                },
+                TagHit {
+                    name: "solo".into(),
+                    score: 0.95,
+                    category: TagCategory::General,
+                },
+            ],
+            text: "1girl, solo".into(),
+            copy_text: "1girl, solo".into(),
+            rating: "general".into(),
+            rating_score: 0.98,
+        };
+        writer.write(&img, &res, true).unwrap();
+
+        let reloaded = ResultWriter::new(csv_path);
+        let records = reloaded.get_records();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].tags, "1girl, solo");
+
+        reloaded.remove(&img).unwrap();
+        assert!(reloaded.get_records().is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

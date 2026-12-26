@@ -42,6 +42,12 @@ impl PauseFlag {
     }
 }
 
+impl Default for PauseFlag {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 pub struct TaggerBatchOutcome {
     pub ok: usize,
     pub failed: usize,
@@ -73,6 +79,7 @@ fn default_preprocess_workers(total: usize, is_gpu: bool) -> usize {
 }
 
 /// 并行流水线批量反推引擎：多线程并行解码/缩放 -> 有界队列 -> GPU/CPU 推理（CUDA 自动合批）-> 定期落盘。
+#[allow(clippy::too_many_arguments)]
 pub fn run_batch_blocking(
     files: &[PathBuf],
     model_path: &Path,
@@ -261,7 +268,7 @@ pub fn run_batch_blocking(
                 let file = &files[idx];
                 let path_str = file.to_string_lossy().to_string();
                 let completed_next = ok_count + fail_count + 1;
-                let flush = completed_next % 8 == 0 || completed_next == total;
+                let flush = completed_next.is_multiple_of(8) || completed_next == total;
 
                 let step = probs_res.and_then(|probs| {
                     let res = vocab.evaluate(&probs, options)?;

@@ -68,12 +68,11 @@ pub fn parse_parameters(chunks: &BTreeMap<String, String>) -> GenerationParamete
             return finish(p);
         }
 
-        if trimmed.as_bytes().len() > 11
+        if trimmed.len() > 11
             && trimmed.as_bytes()[..11].eq_ignore_ascii_case(b"parameters:")
+            && try_parse_webui(&trimmed[11..], &mut p)
         {
-            if try_parse_webui(&trimmed[11..], &mut p) {
-                return finish(p);
-            }
+            return finish(p);
         }
     }
 
@@ -755,4 +754,46 @@ fn dedup_join(items: &[String], sep: &str) -> String {
 fn format_compact_f64(v: f64) -> String {
     let s = format!("{v:.2}");
     s.trim_end_matches('0').trim_end_matches('.').to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn comfyui_parser_handles_i32_min_clip_skip_and_deep_chains() {
+        let mut root = serde_json::Map::new();
+        root.insert(
+            "clip_skip".into(),
+            serde_json::json!({
+                "class_type": "CLIPSetLastLayer",
+                "inputs": { "stop_at_clip_layer": i32::MIN }
+            }),
+        );
+        // 构造超过递归上限的深链表，确保不会栈溢出
+        for i in 1..=120 {
+            root.insert(
+                format!("n{i}"),
+                serde_json::json!({
+                    "class_type": "ConditioningCombine",
+                    "inputs": { "conditioning_1": [format!("n{}", i + 1), 0] }
+                }),
+            );
+        }
+        root.insert(
+            "sampler".into(),
+            serde_json::json!({
+                "class_type": "KSampler",
+                "inputs": {
+                    "positive": ["n1", 0],
+                    "negative": ["n1", 0],
+                    "steps": 20
+                }
+            }),
+        );
+
+        let mut p = GenerationParameters::default();
+        assert!(try_parse_comfyui(&Value::Object(root).to_string(), &mut p));
+        assert_eq!(p.clip_skip.as_deref(), Some("2147483648"));
+    }
 }

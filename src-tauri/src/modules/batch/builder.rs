@@ -540,7 +540,7 @@ fn merge_prompt(template: &str, incoming: &str, placeholder: &str) -> String {
 }
 
 fn clean_prompt_fragment(text: &str) -> String {
-    let s = text.replace('\u{200B}', "").replace('\u{FEFF}', "");
+    let s = text.replace(['\u{200B}', '\u{FEFF}'], "");
     s.trim()
         .trim_matches(|c| c == ',' || c == '，')
         .trim()

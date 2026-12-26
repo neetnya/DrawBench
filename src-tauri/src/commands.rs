@@ -534,6 +534,7 @@ pub async fn tagger_lora_scan_folder(folder: String) -> Result<Vec<LoraImageCapt
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub async fn tagger_lora_run(
     app: AppHandle,
     state: State<'_, AppState>,

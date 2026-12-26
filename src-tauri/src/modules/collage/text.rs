@@ -134,7 +134,7 @@ pub fn fit_text(font: Option<&FontRef<'_>>, text: &str, px_size: f32, max_width:
     let mut low = 0usize;
     let mut high = chars.len();
     while low < high {
-        let mid = (low + high + 1) / 2;
+        let mid = (low + high).div_ceil(2);
         let candidate: String = chars[..mid].iter().collect::<String>() + "…";
         if measure_text_width(f, &candidate, px_size) <= max_width {
             low = mid;
