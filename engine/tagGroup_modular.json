@@ -2044,16 +2044,9 @@
     "backgrounds": {
       "sfw": [
         "white_background",
-        "halftone_background",
         "argyle_background",
         "checkered_background",
-        "cross_background",
-        "dotted_background",
-        "gingham_background",
-        "grid_background",
-        "plaid_background",
-        "polka_dot_background",
-        "heart_background"
+        "grid_background"
       ],
       "nsfw": [],
       "weights": {
