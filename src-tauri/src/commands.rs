@@ -34,11 +34,34 @@ use crate::modules::tagger::runner::{run_batch_blocking, PauseFlag};
 use crate::modules::tagger::vocabulary::{format_copy, restore_hits, TagVocabulary};
 use crate::modules::{batch, collage, gacha, tagger};
 use parking_lot::Mutex;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
+use std::time::SystemTime;
 use tauri::{AppHandle, Emitter, State};
 use tokio_util::sync::CancellationToken;
+
+type VocabCacheMap = HashMap<PathBuf, (Option<SystemTime>, Arc<TagVocabulary>)>;
+
+fn load_vocab_cached(csv_path: &Path) -> Option<Arc<TagVocabulary>> {
+    static CACHE: OnceLock<Mutex<VocabCacheMap>> = OnceLock::new();
+    let mtime = std::fs::metadata(csv_path).ok().and_then(|m| m.modified().ok());
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    {
+        let g = cache.lock();
+        if let Some((cached_mtime, vocab)) = g.get(csv_path) {
+            if *cached_mtime == mtime {
+                return Some(vocab.clone());
+            }
+        }
+    }
+    let loaded = Arc::new(TagVocabulary::load(csv_path).ok()?);
+    cache
+        .lock()
+        .insert(csv_path.to_path_buf(), (mtime, loaded.clone()));
+    Some(loaded)
+}
 
 struct SlotGuard<'a, T> {
     slot: &'a Mutex<Option<T>>,
@@ -394,12 +417,14 @@ pub fn tagger_format_stored_tags(
     model_name: Option<String>,
     options: TaggerOptions,
 ) -> String {
-    let vocab = model_name
-        .and_then(|name| {
-            let csv = state.paths.models_dir.join(format!("{name}.csv"));
-            TagVocabulary::load(&csv).ok()
-        });
-    let hits = restore_hits(&stored_text, vocab.as_ref());
+    let vocab = model_name.and_then(|name| {
+        let models = scan_models(&state.paths.models_dir);
+        let matched = models
+            .into_iter()
+            .find(|m| m.name.eq_ignore_ascii_case(name.trim()))?;
+        load_vocab_cached(Path::new(&matched.csv_path))
+    });
+    let hits = restore_hits(&stored_text, vocab.as_deref());
     format_copy(&hits, &options)
 }
 

@@ -343,8 +343,20 @@ pub fn try_parse_comfyui(json_str: &str, p: &mut GenerationParameters) -> bool {
     let mut pos_texts = Vec::new();
     let mut neg_texts = Vec::new();
     if let Some(h) = host {
-        collect_texts(&nodes, link_id(node_input(Some(h), "positive")), &mut pos_texts, &mut HashSet::new());
-        collect_texts(&nodes, link_id(node_input(Some(h), "negative")), &mut neg_texts, &mut HashSet::new());
+        collect_texts(
+            &nodes,
+            link_id(node_input(Some(h), "positive")),
+            0,
+            &mut pos_texts,
+            &mut HashSet::new(),
+        );
+        collect_texts(
+            &nodes,
+            link_id(node_input(Some(h), "negative")),
+            0,
+            &mut neg_texts,
+            &mut HashSet::new(),
+        );
     }
 
     if !pos_texts.is_empty() {
@@ -425,7 +437,7 @@ pub fn try_parse_comfyui(json_str: &str, p: &mut GenerationParameters) -> bool {
         let lower = cls.to_ascii_lowercase();
         if lower.contains("clipsetlastlayer") {
             if let Some(stop_at) = val_i32(node_input(Some(node), "stop_at_clip_layer")) {
-                p.clip_skip = Some(stop_at.abs().to_string());
+                p.clip_skip = Some(stop_at.unsigned_abs().to_string());
             }
         }
         if lower.contains("loraloader") {
@@ -499,12 +511,18 @@ fn find_node<'a>(
         .find(|n| class_name(n).to_ascii_lowercase().contains(&kw))
 }
 
+const MAX_COLLECT_TEXT_DEPTH: usize = 64;
+
 fn collect_texts(
     nodes: &BTreeMap<String, &Map<String, Value>>,
     id: Option<String>,
+    depth: usize,
     output: &mut Vec<String>,
     visited: &mut HashSet<String>,
 ) {
+    if depth >= MAX_COLLECT_TEXT_DEPTH {
+        return;
+    }
     let Some(id) = id else { return };
     if id.is_empty() || !visited.insert(id.clone()) {
         return;
@@ -543,7 +561,7 @@ fn collect_texts(
             continue;
         }
         if let Some(child_id) = link_id(Some(v)) {
-            collect_texts(nodes, Some(child_id), output, visited);
+            collect_texts(nodes, Some(child_id), depth + 1, output, visited);
         }
     }
 }

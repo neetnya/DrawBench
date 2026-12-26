@@ -105,6 +105,7 @@ pub async fn fetch_catalog(base_url: &str) -> ObjectInfoResponse {
     let fallback = ComfyOptionsCatalog::default();
     let http = Client::builder()
         .timeout(Duration::from_secs(8))
+        .redirect(reqwest::redirect::Policy::none())
         .build()
         .unwrap_or_else(|_| Client::new());
 
@@ -183,6 +184,7 @@ pub async fn fetch_lora_options(base_url: &str, model_only: bool) -> Result<Vec<
     let normalized = ComfyClient::normalize(base_url);
     let http = Client::builder()
         .timeout(Duration::from_secs(8))
+        .redirect(reqwest::redirect::Policy::none())
         .build()
         .unwrap_or_else(|_| Client::new());
     let cls = if model_only {

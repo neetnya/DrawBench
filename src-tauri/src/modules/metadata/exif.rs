@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, HashSet};
 use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
 
 const MAX_TAG_BYTES: usize = 16 * 1024 * 1024;
@@ -32,13 +32,13 @@ pub fn read_text_tags(tiff: &[u8]) -> BTreeMap<String, String> {
 pub fn read_orientation_from_tiff(tiff: &[u8]) -> Option<u16> {
     let little_endian = detect_endian(tiff)?;
     let ifd_offset = read_u32(tiff, 4, little_endian) as usize;
-    if ifd_offset + 2 > tiff.len() {
+    if ifd_offset.checked_add(2).is_none_or(|end| end > tiff.len()) {
         return None;
     }
     let count = read_u16(tiff, ifd_offset, little_endian) as usize;
     let mut pos = ifd_offset + 2;
     for _ in 0..count {
-        if pos + 12 > tiff.len() {
+        if pos.checked_add(12).is_none_or(|end| end > tiff.len()) {
             break;
         }
         let tag = read_u16(tiff, pos, little_endian);
@@ -56,7 +56,7 @@ pub fn read_orientation_from_tiff(tiff: &[u8]) -> Option<u16> {
 
 /// 从 JPEG / WebP / TIFF 文件快速提取 EXIF Orientation（未找到或 PNG 等返回 None）。
 pub fn read_image_orientation(path: &Path) -> Option<u16> {
-    let mut file = File::open(path).ok()?;
+    let mut file = BufReader::new(File::open(path).ok()?);
     let mut head = [0u8; 12];
     let n = file.read(&mut head).ok()?;
     if n < 4 {
@@ -185,7 +185,10 @@ fn read_ifd(
     visited: &mut HashSet<usize>,
     result: &mut BTreeMap<String, String>,
 ) {
-    if depth > MAX_IFD_DEPTH || !visited.insert(ifd_offset) || ifd_offset + 2 > tiff.len() {
+    if depth > MAX_IFD_DEPTH
+        || !visited.insert(ifd_offset)
+        || ifd_offset.checked_add(2).is_none_or(|end| end > tiff.len())
+    {
         return;
     }
 
@@ -193,7 +196,7 @@ fn read_ifd(
     let mut pos = ifd_offset + 2;
 
     for _ in 0..count {
-        if pos + 12 > tiff.len() {
+        if pos.checked_add(12).is_none_or(|end| end > tiff.len()) {
             break;
         }
         let tag = read_u16(tiff, pos, little_endian);
@@ -210,8 +213,11 @@ fn read_ifd(
         if let Some(name) = tag_name(tag) {
             if value_count > 0 && value_count <= MAX_TAG_BYTES {
                 let data_offset = if value_count <= 4 { pos + 8 } else { value_offset };
-                if data_offset + value_count <= tiff.len() {
-                    let slice = &tiff[data_offset..data_offset + value_count];
+                if let Some(end) = data_offset
+                    .checked_add(value_count)
+                    .filter(|&end| end <= tiff.len())
+                {
+                    let slice = &tiff[data_offset..end];
                     let decoded = match typ {
                         2 => Some(decode_utf8_or_latin1(slice)),
                         7 => Some(read_user_comment(slice, little_endian)),

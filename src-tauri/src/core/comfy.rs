@@ -57,6 +57,7 @@ impl ComfyClient {
     pub fn new(base_url: &str, client_id: Option<&str>) -> Self {
         let http = Client::builder()
             .pool_idle_timeout(Duration::from_secs(600))
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .unwrap_or_else(|_| Client::new());
 
@@ -80,15 +81,24 @@ impl ComfyClient {
     }
 
     pub fn normalize(base_url: &str) -> String {
-        let mut url = base_url.trim().to_string();
-        if url.is_empty() {
-            url = "http://127.0.0.1:8188".to_string();
+        let mut raw = base_url.trim().to_string();
+        if raw.is_empty() {
+            return "http://127.0.0.1:8188".to_string();
         }
-        let lower = url.to_ascii_lowercase();
+        let lower = raw.to_ascii_lowercase();
         if !lower.starts_with("http://") && !lower.starts_with("https://") {
-            url = format!("http://{url}");
+            raw = format!("http://{raw}");
         }
-        url.trim_end_matches('/').to_string()
+        if let Ok(mut parsed) = Url::parse(&raw) {
+            if matches!(parsed.scheme(), "http" | "https") && parsed.host_str().is_some() {
+                parsed.set_query(None);
+                parsed.set_fragment(None);
+                let clean_path = parsed.path().trim_end_matches('/').to_string();
+                parsed.set_path(&clean_path);
+                return parsed.to_string().trim_end_matches('/').to_string();
+            }
+        }
+        raw.trim_end_matches('/').to_string()
     }
 
     pub fn build_ws_url(&self) -> Result<String, String> {

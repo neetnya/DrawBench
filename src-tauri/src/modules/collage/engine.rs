@@ -336,11 +336,17 @@ pub fn run_collage_blocking(
         }
 
         let group_num = idx + 1;
-        let height = if grid_mode {
-            max_height
+        let height_u64 = if grid_mode {
+            max_height_u64
         } else {
-            header_height + group.len() as u32 * (label_height + tile + gap) + gap
+            (header_height as u64)
+                .saturating_add(
+                    (group.len() as u64)
+                        .saturating_mul(label_height as u64 + tile as u64 + gap as u64),
+                )
+                .saturating_add(gap as u64)
         };
+        let height = height_u64.min(u32::MAX as u64) as u32;
         let sheet_name = format!("{prefix}_{group_num:0pad_width$}{ext}");
 
         emit_progress(CollageProgress {
@@ -351,7 +357,7 @@ pub fn run_collage_blocking(
         if req.dry_run {
             if req.flat {
                 emit_log(format!(
-                    "[PLAN] 平铺 {cell_count} 张图片 → {sheet_name}（{grid_cols}×{grid_rows} 宫格，{width}×{height}）"
+                    "[PLAN] 平铺 {cell_count} 张图片 → {sheet_name}（{grid_cols}×{grid_rows} 宫格，{width_u64}×{height_u64}）"
                 ));
             } else if grid_mode {
                 let key = &group[0];
@@ -362,11 +368,11 @@ pub fn run_collage_blocking(
                     format!("  [缺失 {}]", models.len() - present)
                 };
                 emit_log(format!(
-                    "[PLAN] 第 {group_num}/{total_groups} 张 → {sheet_name}（{grid_cols}×{grid_rows} 宫格，{width}×{height}） - {key}{flag}"
+                    "[PLAN] 第 {group_num}/{total_groups} 张 → {sheet_name}（{grid_cols}×{grid_rows} 宫格，{width_u64}×{height_u64}） - {key}{flag}"
                 ));
             } else {
                 emit_log(format!(
-                    "[PLAN] 第 {group_num}/{total_groups} 张 → {sheet_name}（{} 行 × {} 列，{width}×{height}）",
+                    "[PLAN] 第 {group_num}/{total_groups} 张 → {sheet_name}（{} 行 × {} 列，{width_u64}×{height_u64}）",
                     group.len(),
                     models.len()
                 ));
@@ -798,24 +804,44 @@ fn blit_rgb(dst: &mut RgbImage, src: &RgbImage, ox: u32, oy: u32) {
 
 fn save_sheet(sheet: &RgbImage, output_path: &Path, fmt: &str, quality: u8) -> Result<(), String> {
     use std::io::Write;
-    let file = File::create(output_path)
-        .map_err(|e| format!("创建输出文件失败（{}）：{e}", output_path.display()))?;
-    let mut writer = BufWriter::new(file);
+    let file_name = output_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("sheet");
+    let tmp_path =
+        output_path.with_file_name(format!(".{file_name}.{}.tmp", uuid::Uuid::new_v4().simple()));
 
-    match fmt {
-        "jpg" => JpegEncoder::new_with_quality(&mut writer, quality)
-            .write_image(sheet.as_raw(), sheet.width(), sheet.height(), ColorType::Rgb8.into())
-            .map_err(|e| format!("编码 JPEG 失败：{e}"))?,
-        "webp" => WebPEncoder::new_lossless(&mut writer)
-            .write_image(sheet.as_raw(), sheet.width(), sheet.height(), ColorType::Rgb8.into())
-            .map_err(|e| format!("编码 WebP 失败：{e}"))?,
-        _ => PngEncoder::new(&mut writer)
-            .write_image(sheet.as_raw(), sheet.width(), sheet.height(), ColorType::Rgb8.into())
-            .map_err(|e| format!("编码 PNG 失败：{e}"))?,
+    let write_res: Result<(), String> = (|| {
+        let file = File::create(&tmp_path)
+            .map_err(|e| format!("创建临时输出文件失败（{}）：{e}", tmp_path.display()))?;
+        let mut writer = BufWriter::new(file);
+
+        match fmt {
+            "jpg" => JpegEncoder::new_with_quality(&mut writer, quality)
+                .write_image(sheet.as_raw(), sheet.width(), sheet.height(), ColorType::Rgb8.into())
+                .map_err(|e| format!("编码 JPEG 失败：{e}"))?,
+            "webp" => WebPEncoder::new_lossless(&mut writer)
+                .write_image(sheet.as_raw(), sheet.width(), sheet.height(), ColorType::Rgb8.into())
+                .map_err(|e| format!("编码 WebP 失败：{e}"))?,
+            _ => PngEncoder::new(&mut writer)
+                .write_image(sheet.as_raw(), sheet.width(), sheet.height(), ColorType::Rgb8.into())
+                .map_err(|e| format!("编码 PNG 失败：{e}"))?,
+        }
+        writer
+            .flush()
+            .map_err(|e| format!("写入输出文件失败（{}）：{e}", output_path.display()))
+    })();
+
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e);
     }
-    writer
-        .flush()
-        .map_err(|e| format!("写入输出文件失败（{}）：{e}", output_path.display()))
+
+    if let Err(e) = fs::rename(&tmp_path, output_path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("替换输出文件失败（{}）：{e}", output_path.display()));
+    }
+    Ok(())
 }
 
 fn build_index(

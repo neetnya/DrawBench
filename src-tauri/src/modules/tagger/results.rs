@@ -47,25 +47,40 @@ impl ResultWriter {
     pub fn remove(&self, image_path: &Path) -> Result<(), String> {
         let mut g = self.inner.lock();
         self.ensure_loaded(&mut g);
+        if g.load_failed {
+            return Err(format!(
+                "无法读取原有结果文件，已中止删除以避免覆盖历史数据：{}",
+                self.csv_path.display()
+            ));
+        }
         let key = key_from_path(image_path);
-        let Some(at) = g.index.remove(&key) else {
+        let Some(&at) = g.index.get(&key) else {
             return Ok(());
         };
-        g.lines.remove(at);
+        let mut next_lines = g.lines.clone();
+        next_lines.remove(at);
+        write_csv_lines(&self.csv_path, &next_lines)?;
+        g.lines = next_lines;
+        g.index.remove(&key);
         for idx in g.index.values_mut() {
             if *idx > at {
                 *idx -= 1;
             }
         }
-        self.save_locked(&mut g)
+        g.dirty = false;
+        Ok(())
     }
 
     pub fn clear(&self) -> Result<(), String> {
         let mut g = self.inner.lock();
         self.ensure_loaded(&mut g);
+        write_csv_lines(&self.csv_path, &[])?;
         g.lines.clear();
         g.index.clear();
-        self.save_locked(&mut g)
+        g.loaded = true;
+        g.load_failed = false;
+        g.dirty = false;
+        Ok(())
     }
 
     pub fn write(&self, image_path: &Path, result: &TagResult, flush: bool) -> Result<(), String> {
@@ -80,38 +95,49 @@ impl ResultWriter {
 
         let file = image_path
             .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("");
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default();
         let dir = image_path
             .parent()
-            .and_then(|p| p.to_str())
-            .unwrap_or("");
-        let key = make_key(dir, file);
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let key = make_key(&dir, &file);
 
         let rating = result.rating.as_str();
         let score = format!("{:.4}", result.rating_score);
 
         let line = format!(
             "{},{},{},{},{},{}",
-            csv_escape(file),
-            csv_escape(dir),
+            csv_escape(&file),
+            csv_escape(&dir),
             result.tags.len(),
             csv_escape(rating),
             score,
             csv_escape(&result.text)
         );
 
-        if let Some(&at) = g.index.get(&key) {
-            g.lines[at] = line;
+        let prev_line = g.index.get(&key).map(|&at| (at, g.lines[at].clone()));
+        if let Some((at, _)) = &prev_line {
+            g.lines[*at] = line;
         } else {
             let at = g.lines.len();
-            g.index.insert(key, at);
+            g.index.insert(key.clone(), at);
             g.lines.push(line);
         }
 
         g.dirty = true;
         if flush {
-            self.save_locked(&mut g)?;
+            if let Err(err) = write_csv_lines(&self.csv_path, &g.lines) {
+                // 回滚本次内存修改，避免内存状态与磁盘偏离
+                if let Some((at, old)) = prev_line {
+                    g.lines[at] = old;
+                } else {
+                    g.lines.pop();
+                    g.index.remove(&key);
+                }
+                return Err(err);
+            }
+            g.dirty = false;
         }
         Ok(())
     }
@@ -121,7 +147,9 @@ impl ResultWriter {
         if !g.dirty || g.load_failed {
             return Ok(());
         }
-        self.save_locked(&mut g)
+        write_csv_lines(&self.csv_path, &g.lines)?;
+        g.dirty = false;
+        Ok(())
     }
 
     fn ensure_loaded(&self, g: &mut WriterInner) {
@@ -140,12 +168,8 @@ impl ResultWriter {
                 g.loaded = true;
                 g.load_failed = false;
                 let text = content.trim_start_matches('\u{feff}');
-                for raw in text.lines() {
-                    if raw.trim().is_empty() {
-                        continue;
-                    }
-                    let cells = split_csv(raw);
-                    if cells.is_empty() {
+                for cells in parse_csv_records(text) {
+                    if cells.is_empty() || (cells.len() == 1 && cells[0].trim().is_empty()) {
                         continue;
                     }
                     if cells[0] == "文件名" || cells[0] == "时间" || cells[0].starts_with("时间") {
@@ -187,48 +211,87 @@ impl ResultWriter {
             }
         }
     }
+}
 
-    fn save_locked(&self, g: &mut WriterInner) -> Result<(), String> {
-        if let Some(parent) = self.csv_path.parent() {
-            fs::create_dir_all(parent).map_err(|e| format!("创建结果目录失败：{e}"))?;
-        }
-        let mut out = String::with_capacity(64 + g.lines.len() * 128);
-        out.push('\u{feff}');
-        out.push_str(HEADER);
+fn write_csv_lines(csv_path: &Path, lines: &[String]) -> Result<(), String> {
+    if let Some(parent) = csv_path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("创建结果目录失败：{e}"))?;
+    }
+    let mut out = String::with_capacity(64 + lines.len() * 128);
+    out.push('\u{feff}');
+    out.push_str(HEADER);
+    out.push_str("\r\n");
+    for line in lines {
+        out.push_str(line);
         out.push_str("\r\n");
-        for line in &g.lines {
-            out.push_str(line);
-            out.push_str("\r\n");
-        }
+    }
 
-        let tmp = self.csv_path.with_file_name(format!(
-            "results.{}.tmp",
-            Uuid::new_v4().simple()
-        ));
-        fs::write(&tmp, out.as_bytes()).map_err(|e| format!("写入临时 CSV 失败：{e}"))?;
-        let mut last_err = None;
-        for attempt in 0..4 {
-            match fs::rename(&tmp, &self.csv_path) {
-                Ok(()) => {
-                    g.dirty = false;
-                    return Ok(());
-                }
-                Err(e) => {
-                    last_err = Some(e);
-                    if attempt < 3 {
-                        std::thread::sleep(std::time::Duration::from_millis(
-                            35 * (attempt as u64 + 1),
-                        ));
-                    }
+    let tmp = csv_path.with_file_name(format!("results.{}.tmp", Uuid::new_v4().simple()));
+    fs::write(&tmp, out.as_bytes()).map_err(|e| format!("写入临时 CSV 失败：{e}"))?;
+    let mut last_err = None;
+    for attempt in 0..4 {
+        match fs::rename(&tmp, csv_path) {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                last_err = Some(e);
+                if attempt < 3 {
+                    std::thread::sleep(std::time::Duration::from_millis(
+                        35 * (attempt as u64 + 1),
+                    ));
                 }
             }
         }
-        let _ = fs::remove_file(&tmp);
-        Err(format!(
-            "替换 results.csv 失败（文件可能正被占用）：{}",
-            last_err.map(|e| e.to_string()).unwrap_or_default()
-        ))
     }
+    let _ = fs::remove_file(&tmp);
+    Err(format!(
+        "替换 results.csv 失败（文件可能正被占用）：{}",
+        last_err.map(|e| e.to_string()).unwrap_or_default()
+    ))
+}
+
+fn parse_csv_records(text: &str) -> Vec<Vec<String>> {
+    let mut records = Vec::new();
+    let mut row = Vec::with_capacity(8);
+    let mut cur = String::with_capacity(64);
+    let mut quoted = false;
+    let mut chars = text.chars().peekable();
+
+    while let Some(c) = chars.next() {
+        if quoted {
+            if c == '"' {
+                if chars.peek() == Some(&'"') {
+                    cur.push('"');
+                    chars.next();
+                } else {
+                    quoted = false;
+                }
+            } else {
+                cur.push(c);
+            }
+        } else {
+            match c {
+                '"' => quoted = true,
+                ',' => row.push(std::mem::take(&mut cur)),
+                '\r' => {
+                    if chars.peek() == Some(&'\n') {
+                        chars.next();
+                    }
+                    row.push(std::mem::take(&mut cur));
+                    records.push(std::mem::take(&mut row));
+                }
+                '\n' => {
+                    row.push(std::mem::take(&mut cur));
+                    records.push(std::mem::take(&mut row));
+                }
+                _ => cur.push(c),
+            }
+        }
+    }
+    if !cur.is_empty() || !row.is_empty() {
+        row.push(cur);
+        records.push(row);
+    }
+    records
 }
 
 fn parse_record_line(line: &str) -> Option<SavedRecord> {
@@ -256,9 +319,15 @@ fn parse_record_line(line: &str) -> Option<SavedRecord> {
 }
 
 fn key_from_path(p: &Path) -> String {
-    let file = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
-    let dir = p.parent().and_then(|d| d.to_str()).unwrap_or("");
-    make_key(dir, file)
+    let file = p
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let dir = p
+        .parent()
+        .map(|d| d.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    make_key(&dir, &file)
 }
 
 fn make_key(dir: &str, file: &str) -> String {

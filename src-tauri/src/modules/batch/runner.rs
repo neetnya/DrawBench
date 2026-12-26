@@ -127,11 +127,11 @@ pub async fn run_batch(
     let max_px = req
         .img2img_max_pixels
         .unwrap_or(settings.img2img_max_pixels)
-        .max(65536) as u64;
+        .clamp(65536, 64_000_000) as u64;
     let max_edge = req
         .img2img_max_long_edge
         .unwrap_or(settings.img2img_max_long_edge)
-        .max(64) as u32;
+        .clamp(64, 16_384) as u32;
     let raw_denoise = req.img2img_denoise.unwrap_or(settings.img2img_denoise);
     let i2i_denoise = if raw_denoise.is_finite() {
         raw_denoise.clamp(0.0, 1.0)
@@ -224,8 +224,11 @@ pub async fn run_batch(
     };
 
     let trigger_lookup = settings.build_trigger_lookup();
-    let total_tasks =
-        effective_workflows.len() * prompts.len() * count_per_prompt * prepared_i2i.len();
+    let total_tasks = effective_workflows
+        .len()
+        .saturating_mul(prompts.len())
+        .saturating_mul(count_per_prompt)
+        .saturating_mul(prepared_i2i.len());
 
     let err_logger = emit_log.clone();
     let monitor = ComfyProgressMonitor::new(
@@ -292,9 +295,28 @@ pub async fn run_batch(
                         i2i.as_ref(),
                     );
 
+                    let submit_fut = client.submit(json_payload);
+                    tokio::pin!(submit_fut);
                     let res = tokio::select! {
-                        _ = cancel.cancelled() => break 'outer,
-                        r = client.submit(json_payload) => r,
+                        biased;
+                        r = &mut submit_fut => r,
+                        _ = cancel.cancelled() => {
+                            // 给已在途的提交留极短宽限以捕获 prompt_id，便于后续 delete_pending 撤销
+                            if let Ok(r) = tokio::time::timeout(
+                                std::time::Duration::from_millis(300),
+                                &mut submit_fut,
+                            )
+                            .await
+                            {
+                                if r.is_ok() {
+                                    submitted += 1;
+                                    if let Some(pid) = r.prompt_id {
+                                        monitor.track_prompt(pid, wf.name.clone());
+                                    }
+                                }
+                            }
+                            break 'outer;
+                        }
                     };
                     if res.is_ok() {
                         submitted += 1;

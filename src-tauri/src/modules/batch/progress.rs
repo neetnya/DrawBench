@@ -231,6 +231,16 @@ impl ComfyProgressMonitor {
         self.cancel.cancel();
         self.done_notify.notify_waiters();
     }
+}
+
+impl Drop for ComfyProgressMonitor {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+        self.done_notify.notify_waiters();
+    }
+}
+
+impl ComfyProgressMonitor {
 
     pub async fn wait_for_completion(&self, external_cancel: &CancellationToken) -> BatchProgressSnapshot {
         loop {

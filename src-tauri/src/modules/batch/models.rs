@@ -233,9 +233,13 @@ impl BatchSettings {
     pub fn normalize(&mut self) {
         if self.img2img_max_pixels <= 0 {
             self.img2img_max_pixels = 1536 * 1536;
+        } else {
+            self.img2img_max_pixels = self.img2img_max_pixels.clamp(65536, 64_000_000);
         }
         if self.img2img_max_long_edge <= 0 {
             self.img2img_max_long_edge = 2048;
+        } else {
+            self.img2img_max_long_edge = self.img2img_max_long_edge.clamp(64, 16_384);
         }
         if self.img2img_denoise.is_nan() {
             self.img2img_denoise = 0.45;

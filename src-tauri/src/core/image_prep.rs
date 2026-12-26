@@ -77,6 +77,9 @@ pub fn read_info(path: &Path) -> Result<ImageInputInfo, String> {
     })
 }
 
+const MAX_OUTPUT_PIXELS: u64 = 64_000_000;
+const MAX_OUTPUT_EDGE: u32 = 16_384;
+
 pub fn plan_resize(
     info: &ImageInputInfo,
     max_pixels: u64,
@@ -86,7 +89,10 @@ pub fn plan_resize(
     if info.width == 0 || info.height == 0 {
         return Err("图片尺寸无效".into());
     }
-    let alignment = alignment.max(1);
+    let alignment = alignment.clamp(1, 256);
+    let max_pixels = max_pixels.clamp(65536, MAX_OUTPUT_PIXELS);
+    let max_long_edge = max_long_edge.clamp(64, MAX_OUTPUT_EDGE);
+
     let pixels = info.width as u64 * info.height as u64;
     let long_edge = info.width.max(info.height);
     let scale = 1.0_f64
@@ -95,14 +101,23 @@ pub fn plan_resize(
 
     let mut width = ((info.width as f64 * scale).floor() as u32).max(1);
     let mut height = ((info.height as f64 * scale).floor() as u32).max(1);
-    let max_w = (max_pixels / height as u64).max(1) as u32;
-    width = width.min(max_w);
-    let max_h = (max_pixels / width as u64).max(1) as u32;
-    height = height.min(max_h);
+    let max_w = (max_pixels / height as u64).clamp(1, u32::MAX as u64) as u32;
+    width = width.min(max_w).max(1);
+    let max_h = (max_pixels / width as u64).clamp(1, u32::MAX as u64) as u32;
+    height = height.min(max_h).max(1);
 
-    let align = |v: u32| -> u32 { ((v + alignment - 1) / alignment) * alignment };
-    let padded_width = align(width);
-    let padded_height = align(height);
+    let align = |v: u32| -> Result<u32, String> {
+        v.div_ceil(alignment)
+            .checked_mul(alignment)
+            .ok_or_else(|| "对齐后的目标尺寸溢出".to_string())
+    };
+    let padded_width = align(width)?;
+    let padded_height = align(height)?;
+    if (padded_width as u64).saturating_mul(padded_height as u64) > MAX_OUTPUT_PIXELS * 2 {
+        return Err(format!(
+            "对齐后的参考图尺寸过大（{padded_width}×{padded_height}）"
+        ));
+    }
     let needs_crop = width != padded_width || height != padded_height;
 
     Ok(ImageInputPlan {

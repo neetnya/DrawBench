@@ -2,7 +2,7 @@ use super::exif::{decode_utf8_or_latin1, read_text_tags};
 use flate2::read::ZlibDecoder;
 use std::collections::BTreeMap;
 use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
 
 const MAX_CHUNK_BYTES: usize = 64 * 1024 * 1024;
@@ -10,11 +10,12 @@ const MAX_DECOMPRESSED_BYTES: usize = 16 * 1024 * 1024;
 
 /// 从 PNG / WebP / JPEG 容器中提取全部文本元数据块。
 pub fn read_text_chunks(path: &Path) -> Result<BTreeMap<String, String>, String> {
-    let mut file = File::open(path).map_err(|e| format!("无法打开图片：{e}"))?;
-    let file_len = file
+    let raw_file = File::open(path).map_err(|e| format!("无法打开图片：{e}"))?;
+    let file_len = raw_file
         .metadata()
         .map_err(|e| format!("无法获取文件大小：{e}"))?
         .len();
+    let mut file = BufReader::new(raw_file);
 
     let mut head = [0u8; 12];
     let n = file.read(&mut head).map_err(|e| format!("读取文件头失败：{e}"))?;
@@ -40,7 +41,7 @@ fn insert_if_absent_ci(map: &mut BTreeMap<String, String>, key: String, val: Str
     }
 }
 
-fn read_png(file: &mut File, file_len: u64) -> BTreeMap<String, String> {
+fn read_png<R: Read + Seek>(file: &mut R, file_len: u64) -> BTreeMap<String, String> {
     let mut result = BTreeMap::new();
     if file_len < 8 || file.seek(SeekFrom::Start(8)).is_err() {
         return result;
@@ -155,7 +156,7 @@ fn zlib_decompress(data: &[u8]) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&out).into_owned())
 }
 
-fn read_webp(file: &mut File, file_len: u64) -> BTreeMap<String, String> {
+fn read_webp<R: Read + Seek>(file: &mut R, file_len: u64) -> BTreeMap<String, String> {
     let mut result = BTreeMap::new();
     if file_len < 12 || file.seek(SeekFrom::Start(12)).is_err() {
         return result;
@@ -211,7 +212,7 @@ fn read_webp(file: &mut File, file_len: u64) -> BTreeMap<String, String> {
     result
 }
 
-fn read_jpeg(file: &mut File, file_len: u64) -> BTreeMap<String, String> {
+fn read_jpeg<R: Read + Seek>(file: &mut R, file_len: u64) -> BTreeMap<String, String> {
     let mut result = BTreeMap::new();
     if file_len < 2 || file.seek(SeekFrom::Start(2)).is_err() {
         return result;

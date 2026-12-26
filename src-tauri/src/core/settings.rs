@@ -63,19 +63,21 @@ impl SettingsStore {
             *guard = reloaded;
         }
 
-        // 大小写不敏感替换已有键，避免同一段出现重复大小写变体
-        let existing_key = guard
-            .sections
+        // 先在副本上更新并落盘，写盘成功后再提交到内存，避免失败时内存与磁盘分叉
+        let mut next_sections = guard.sections.clone();
+        let existing_key = next_sections
             .keys()
             .find(|k| k.eq_ignore_ascii_case(section))
             .cloned();
         if let Some(key) = existing_key {
-            guard.sections.insert(key, json_val);
+            next_sections.insert(key, json_val);
         } else {
-            guard.sections.insert(section.to_string(), json_val);
+            next_sections.insert(section.to_string(), json_val);
         }
 
-        save_sections(&self.path, &guard.sections)
+        save_sections(&self.path, &next_sections)?;
+        guard.sections = next_sections;
+        Ok(())
     }
 }
 
@@ -122,30 +124,35 @@ fn load_sections(path: &Path) -> SettingsInner {
             load_error: None,
         },
         Ok(_) => {
-            backup_corrupt_file(path);
+            let load_error = backup_corrupt_file(path).err();
             SettingsInner {
                 sections: Map::new(),
-                load_error: None,
+                load_error,
             }
         }
         Err(e) => {
-            logging::error(&format!("配置文件 JSON 格式损坏（{}）：{e}，已备份原文件", path.display()));
-            backup_corrupt_file(path);
+            logging::error(&format!(
+                "配置文件 JSON 格式损坏（{}）：{e}，尝试备份原文件",
+                path.display()
+            ));
+            let load_error = backup_corrupt_file(path).err();
             SettingsInner {
                 sections: Map::new(),
-                load_error: None,
+                load_error,
             }
         }
     }
 }
 
-fn backup_corrupt_file(path: &Path) {
+fn backup_corrupt_file(path: &Path) -> Result<(), String> {
     let ts = chrono::Local::now().format("%Y%m%d_%H%M%S");
     let bak = path.with_file_name(format!(
         "{}.corrupt.{ts}.bak",
         path.file_name().and_then(|s| s.to_str()).unwrap_or("settings.json")
     ));
-    let _ = fs::copy(path, bak);
+    fs::copy(path, &bak)
+        .map(|_| ())
+        .map_err(|e| format!("备份损坏配置文件失败（{}）：{e}", bak.display()))
 }
 
 fn save_sections(path: &Path, sections: &Map<String, Value>) -> Result<(), String> {

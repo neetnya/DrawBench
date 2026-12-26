@@ -257,24 +257,38 @@ impl OnnxTagger {
         let (input_name, input_size, supports_dynamic_batch) = match session.inputs.first() {
             Some(inp) => {
                 let (size, dynamic_batch) = match &inp.input_type {
-                    ValueType::Tensor { shape, .. } => {
-                        if shape.len() == 4 {
-                            if shape[1] == 3 && shape[3] != 3 {
+                    ValueType::Tensor { shape, .. } if shape.len() == 4 => {
+                        if shape[1] == 3 && shape[3] != 3 {
+                            return Err(format!(
+                                "不支持 NCHW 布局的 ONNX 模型（输入形状 {:?}），请使用标准 WD14 NHWC 模型。",
+                                shape
+                            ));
+                        }
+                        if shape[3] > 0 && shape[3] != 3 {
+                            return Err(format!(
+                                "ONNX 模型输入通道数不支持（输入形状 {:?}，需要 3 通道 NHWC）。",
+                                shape
+                            ));
+                        }
+                        if shape[1] > 0 && shape[2] > 0 && shape[1] != shape[2] {
+                            return Err(format!(
+                                "ONNX 模型输入宽高不一致（输入形状 {:?}），暂仅支持正方形 WD14 模型。",
+                                shape
+                            ));
+                        }
+                        let size = if shape[1] >= 32 {
+                            let s = shape[1] as usize;
+                            if s > 2048 {
                                 return Err(format!(
-                                    "不支持 NCHW 布局的 ONNX 模型（输入形状 {:?}），请使用标准 WD14 NHWC 模型。",
-                                    shape
+                                    "ONNX 模型输入尺寸超出允许上限（{s} > 2048）。"
                                 ));
                             }
-                            let size = if shape[1] >= 32 {
-                                shape[1] as usize
-                            } else {
-                                448
-                            };
-                            let dynamic_batch = shape[0] <= 0;
-                            (size, dynamic_batch)
+                            s
                         } else {
-                            (448, false)
-                        }
+                            448
+                        };
+                        let dynamic_batch = shape[0] <= 0;
+                        (size, dynamic_batch)
                     }
                     _ => (448, false),
                 };
@@ -319,8 +333,14 @@ impl OnnxTagger {
         if batch_size == 0 {
             return Ok(Vec::new());
         }
-        let per_image = self.input_size * self.input_size * 3;
-        let expected = per_image * batch_size;
+        let per_image = self
+            .input_size
+            .checked_mul(self.input_size)
+            .and_then(|v| v.checked_mul(3))
+            .ok_or_else(|| "模型输入尺寸溢出".to_string())?;
+        let expected = per_image
+            .checked_mul(batch_size)
+            .ok_or_else(|| "批次输入尺寸溢出".to_string())?;
         if data.len() != expected {
             return Err(format!(
                 "输入数据长度 {} 与模型输入 {} 不一致",
@@ -341,11 +361,17 @@ impl OnnxTagger {
             .run(inputs)
             .map_err(|e| format!("ONNX 推理执行失败：{e}"))?;
 
+        if outputs.len() == 0 {
+            return Err("ONNX 模型未返回任何输出张量".into());
+        }
         let (_out_shape, slice) = outputs[0]
             .try_extract_tensor::<f32>()
             .map_err(|e| format!("提取输出 Tensor 失败：{e}"))?;
 
-        if slice.len() % batch_size != 0 {
+        if slice.is_empty() {
+            return Err("ONNX 模型返回空输出张量".into());
+        }
+        if !slice.len().is_multiple_of(batch_size) {
             return Err(format!(
                 "模型输出长度 {} 无法按 batch={} 均分",
                 slice.len(),
@@ -354,6 +380,9 @@ impl OnnxTagger {
         }
 
         let stride = slice.len() / batch_size;
+        if stride == 0 {
+            return Err("ONNX 模型单张输出长度为 0".into());
+        }
         let mut results = Vec::with_capacity(batch_size);
         for chunk in slice.chunks_exact(stride) {
             results.push(chunk.to_vec());

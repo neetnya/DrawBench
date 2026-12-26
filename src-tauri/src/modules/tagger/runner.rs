@@ -105,7 +105,7 @@ pub fn run_batch_blocking(
 
     let input_size = tagger.input_size;
     let is_gpu = tagger.is_gpu();
-    let max_batch = tagger.preferred_batch_size();
+    let mut max_batch = tagger.preferred_batch_size();
     let worker_count = default_preprocess_workers(total, is_gpu);
     let chan_cap = (worker_count * 2).clamp(2, 12);
 
@@ -244,7 +244,8 @@ pub fn run_batch_blocking(
                         .zip(probs_list.into_iter().map(Ok))
                         .collect(),
                     Err(_) => {
-                        // 兼容部分声称动态维度但实际仅支持 batch=1 的模型，自动降级逐张推理
+                        // 兼容部分声称动态维度但实际仅支持 batch=1 的模型，永久降级为单张推理避免每批重复失败
+                        max_batch = 1;
                         ready_batch
                             .into_iter()
                             .map(|(idx, data)| (idx, tagger.run(data)))
@@ -305,7 +306,7 @@ pub fn run_batch_blocking(
     });
 
     if let Some(w) = writer {
-        let _ = w.flush();
+        w.flush()?;
     }
 
     Ok(TaggerBatchOutcome {
