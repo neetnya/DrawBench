@@ -42,6 +42,12 @@ function parseTagKeySet(rawStr) {
   return keys;
 }
 
+function clampThreshold(rawVal, min, max, fallback) {
+  const n = parseFloat(rawVal);
+  if (Number.isNaN(n)) return fallback;
+  return Math.min(max, Math.max(min, n));
+}
+
 function buildFinalTags(rawTags, removedSet, prefixTokens) {
   const seen = new Set();
   const out = [];
@@ -82,6 +88,8 @@ export function mountLoraTaggerView(root) {
   let globalSearch = '';
   let removedSet = new Set();
   let running = false;
+  let pendingClearRemovedOnStart = false;
+  let globalTextPending = false;
 
   root.innerHTML = `
     <!-- 顶部工具条 -->
@@ -173,6 +181,7 @@ export function mountLoraTaggerView(root) {
           <!-- 单图文本模式 -->
           <div id="lt-single-pane-text" class="card-body col" style="display:none; padding: 8px 10px; gap: 6px; min-height: 0;">
             <div id="lt-single-prefix-hint" class="sub-text" style="font-size: 11.5px; display:none;"></div>
+            <div id="lt-single-blocked-hint" class="text-warn" style="font-size: 11.5px; display:none;"></div>
             <textarea id="lt-single-textarea" class="grow mono" placeholder="直接编辑当前图片标签（逗号分隔）…" disabled></textarea>
           </div>
         </div>
@@ -299,6 +308,16 @@ export function mountLoraTaggerView(root) {
       out.push(idx);
     });
     return out;
+  }
+
+  function ensureActiveVisible() {
+    const visible = getVisibleIndices();
+    if (!visible.length) return false;
+    if (!visible.includes(activeIdx)) {
+      activeIdx = visible[0];
+      return true;
+    }
+    return false;
   }
 
   function aggregateTags() {
@@ -438,6 +457,7 @@ export function mountLoraTaggerView(root) {
       $('#lt-single-textarea').disabled = true;
       $('#lt-single-textarea').value = '';
       $('#lt-single-prefix-hint').style.display = 'none';
+      $('#lt-single-blocked-hint').style.display = 'none';
       $('#lt-single-cloud').innerHTML = `<div class="preview-placeholder" style="width:100%;">未选择图片</div>`;
       updateControls();
       return;
@@ -516,6 +536,7 @@ export function mountLoraTaggerView(root) {
     }
     if (syncTextarea) {
       $('#lt-single-textarea').value = ownVisible.map((x) => x.raw).join(', ');
+      $('#lt-single-blocked-hint').style.display = 'none';
     }
 
     updateControls();
@@ -525,6 +546,7 @@ export function mountLoraTaggerView(root) {
     const diffEl = $('#lt-text-diff');
     if (!allTags.length) {
       diffEl.textContent = '';
+      globalTextPending = false;
       return;
     }
     const pastedKeys = parseTagKeySet($('#lt-global-textarea').value);
@@ -532,7 +554,9 @@ export function mountLoraTaggerView(root) {
     for (const t of allTags) {
       if (!pastedKeys.has(t.key)) willRemove += 1;
     }
-    if (willRemove === removedSet.size) {
+    const isSame = willRemove === removedSet.size && allTags.every((t) => pastedKeys.has(t.key) !== removedSet.has(t.key));
+    globalTextPending = !isSame;
+    if (isSame) {
       diffEl.textContent = willRemove > 0 ? `已应用删词：${willRemove} 个` : '与原去重表一致';
       diffEl.style.color = '';
     } else {
@@ -541,7 +565,7 @@ export function mountLoraTaggerView(root) {
     }
   }
 
-  function renderGlobalPanels({ syncTextarea = true } = {}) {
+  function renderGlobalPanels({ syncTextarea = true, forceTextarea = false } = {}) {
     const allTags = aggregateTags();
     const removedCount = allTags.filter((t) => removedSet.has(t.key)).length;
     $('#lt-global-stat').textContent = removedCount
@@ -550,8 +574,9 @@ export function mountLoraTaggerView(root) {
 
     const kept = allTags.filter((t) => !removedSet.has(t.key));
     const removed = allTags.filter((t) => removedSet.has(t.key));
-    if (syncTextarea) {
+    if (syncTextarea && (forceTextarea || !globalTextPending)) {
       $('#lt-global-textarea').value = kept.map((t) => t.display).join(', ');
+      globalTextPending = false;
     }
     $('#lt-removed-label').textContent = `本次已删标签（${removed.length} 个）`;
     $('#lt-removed-preview').textContent = removed.length
@@ -616,7 +641,7 @@ export function mountLoraTaggerView(root) {
         if (running) return;
         if (removedSet.has(tag.key)) removedSet.delete(tag.key);
         else removedSet.add(tag.key);
-        refreshAll({ syncSingleTextarea: true, syncGlobalTextarea: true });
+        refreshAll({ syncSingleTextarea: true, syncGlobalTextarea: true, forceGlobalTextarea: true });
       };
       frag.appendChild(chip);
     }
@@ -624,10 +649,14 @@ export function mountLoraTaggerView(root) {
     updateControls();
   }
 
-  function refreshAll({ syncSingleTextarea = true, syncGlobalTextarea = true } = {}) {
+  function refreshAll({
+    syncSingleTextarea = true,
+    syncGlobalTextarea = true,
+    forceGlobalTextarea = false,
+  } = {}) {
     renderImageList();
     renderSingleEditor({ syncTextarea: syncSingleTextarea });
-    renderGlobalPanels({ syncTextarea: syncGlobalTextarea });
+    renderGlobalPanels({ syncTextarea: syncGlobalTextarea, forceTextarea: forceGlobalTextarea });
   }
 
   function selectItem(idx) {
@@ -676,11 +705,16 @@ export function mountLoraTaggerView(root) {
   }
 
   async function loadFolder(dir) {
-    if (running || !dir) return;
+    if (!dir) return;
+    if (running) {
+      toast('反推进行中，请先停止后再切换文件夹', 'error');
+      return;
+    }
     try {
       const scanned = await invoke('tagger_lora_scan_folder', { folder: dir });
       folderPath = dir;
       removedSet.clear();
+      globalTextPending = false;
       activeTagFilter = '';
       activeTagFilterLabel = '';
       items = scanned.map((r) => {
@@ -692,7 +726,7 @@ export function mountLoraTaggerView(root) {
           tags: [...tags],
           savedTags: [...tags],
           origTags: [...tags],
-          state: r.hasTxt && tags.length ? 'done' : 'pending',
+          state: r.hasTxt ? 'done' : 'pending',
           elapsedMs: 0,
           error: null,
         };
@@ -707,13 +741,13 @@ export function mountLoraTaggerView(root) {
       $('#lt-status').textContent = items.length
         ? `已载入 ${items.length} 张图，可直接精修或点击「开始反推」`
         : '该文件夹下没有支持的图片文件';
-      refreshAll({ syncSingleTextarea: true, syncGlobalTextarea: true });
+      refreshAll({ syncSingleTextarea: true, syncGlobalTextarea: true, forceGlobalTextarea: true });
     } catch (err) {
       toast(`扫描文件夹失败：${err}`, 'error');
     }
   }
 
-  async function runTagging(targetFiles) {
+  async function runTagging(targetFiles, { isFullRun = false } = {}) {
     if (running || !targetFiles.length) return;
     const modelName = $('#lt-model').value;
     if (!modelName) {
@@ -721,10 +755,13 @@ export function mountLoraTaggerView(root) {
       return;
     }
 
+    const threshold = clampThreshold($('#lt-thr').value, 0.05, 0.95, 0.35);
+    const characterThreshold = clampThreshold($('#lt-cthr').value, 0.05, 0.99, 0.85);
+    $('#lt-thr').value = threshold;
+    $('#lt-cthr').value = characterThreshold;
+
     running = true;
-    if (targetFiles.length === items.length) {
-      removedSet.clear();
-    }
+    pendingClearRemovedOnStart = isFullRun;
     $('#lt-dot').classList.add('busy');
     $('#lt-prog-bar').style.width = '0%';
     $('#lt-prog-text').textContent = `0 / ${targetFiles.length}`;
@@ -737,8 +774,8 @@ export function mountLoraTaggerView(root) {
         modelName,
         threads: taggerSettings?.threads ?? 4,
         device: taggerSettings?.device || 'auto',
-        threshold: parseFloat($('#lt-thr').value) || 0.35,
-        characterThreshold: parseFloat($('#lt-cthr').value) || 0.85,
+        threshold,
+        characterThreshold,
       });
       const providerTag = res.provider ? ` [${res.provider}]` : '';
       const msg = res.cancelled
@@ -751,6 +788,7 @@ export function mountLoraTaggerView(root) {
       toast(String(err), 'error');
     } finally {
       running = false;
+      pendingClearRemovedOnStart = false;
       $('#lt-dot').classList.remove('busy');
       refreshAll({ syncSingleTextarea: true, syncGlobalTextarea: true });
     }
@@ -771,12 +809,15 @@ export function mountLoraTaggerView(root) {
         toast(`保存失败：${summary.errors?.[0] || it.fileName}`, 'error');
         return;
       }
-      const finalTags = buildFinalTags(it.tags, removedSet, parseTagTokens(prefix));
-      it.tags = [...finalTags];
+      const prefixTokens = parseTagTokens(prefix);
+      const finalTags = buildFinalTags(it.tags, removedSet, prefixTokens);
+      const ownKept = it.tags.filter((t) => !removedSet.has(normalizeTagKey(t)));
+      it.tags = [...ownKept];
+      it.origTags = [...ownKept];
       it.savedTags = [...finalTags];
-      it.origTags = [...finalTags];
       it.hasTxt = true;
       it.state = 'done';
+      ensureActiveVisible();
       const txtName = it.fileName.replace(/\.[^.]+$/, '') + '.txt';
       $('#lt-status').textContent = `已保存：${txtName}`;
       toast(`已保存同名文件：${txtName}`, 'ok');
@@ -802,20 +843,33 @@ export function mountLoraTaggerView(root) {
       });
       const failedSet = new Set((summary.failedPaths || []).map((p) => p.toLowerCase()));
       const prefixTokens = parseTagTokens(prefix);
+      const allSucceeded = summary.failed === 0;
       for (const it of ready) {
         if (failedSet.has(it.path.toLowerCase())) continue;
         const finalTags = buildFinalTags(it.tags, removedSet, prefixTokens);
-        it.tags = [...finalTags];
+        if (allSucceeded) {
+          it.tags = [...finalTags];
+          it.origTags = [...finalTags];
+        } else {
+          const ownKept = it.tags.filter((t) => !removedSet.has(normalizeTagKey(t)));
+          it.tags = [...ownKept];
+          it.origTags = [...ownKept];
+        }
         it.savedTags = [...finalTags];
-        it.origTags = [...finalTags];
         it.hasTxt = true;
         it.state = 'done';
       }
-      if (summary.failed === 0) {
+      if (allSucceeded) {
         removedSet.clear();
+        globalTextPending = false;
         $('#lt-prefix').value = '';
       }
-      refreshAll({ syncSingleTextarea: true, syncGlobalTextarea: true });
+      ensureActiveVisible();
+      refreshAll({
+        syncSingleTextarea: true,
+        syncGlobalTextarea: true,
+        forceGlobalTextarea: allSucceeded,
+      });
       const skipMsg = skipped > 0 ? `，跳过 ${skipped} 张未打标/失败` : '';
       const msg =
         summary.failed > 0
@@ -841,10 +895,10 @@ export function mountLoraTaggerView(root) {
     if (dir) await loadFolder(dir);
   };
 
-  $('#lt-run-all').onclick = () => runTagging(items.map((x) => x.path));
+  $('#lt-run-all').onclick = () => runTagging(items.map((x) => x.path), { isFullRun: true });
   $('#lt-run-one').onclick = () => {
     const it = items[activeIdx];
-    if (it) runTagging([it.path]);
+    if (it) runTagging([it.path], { isFullRun: false });
   };
   $('#lt-stop').onclick = async () => {
     await invoke('tagger_cancel');
@@ -852,6 +906,11 @@ export function mountLoraTaggerView(root) {
   };
 
   // 左栏筛选
+  const applyListFilterChange = () => {
+    const changed = ensureActiveVisible();
+    renderImageList();
+    if (changed) renderSingleEditor({ syncTextarea: true });
+  };
   const syncListFilterBtns = () => {
     $('#lt-lf-all').classList.toggle('btn-soft', listFilter === 'all');
     $('#lt-lf-dirty').classList.toggle('btn-soft', listFilter === 'dirty');
@@ -860,26 +919,26 @@ export function mountLoraTaggerView(root) {
   $('#lt-lf-all').onclick = () => {
     listFilter = 'all';
     syncListFilterBtns();
-    renderImageList();
+    applyListFilterChange();
   };
   $('#lt-lf-dirty').onclick = () => {
     listFilter = 'dirty';
     syncListFilterBtns();
-    renderImageList();
+    applyListFilterChange();
   };
   $('#lt-lf-notxt').onclick = () => {
     listFilter = 'notxt';
     syncListFilterBtns();
-    renderImageList();
+    applyListFilterChange();
   };
   $('#lt-img-search').oninput = (e) => {
     listSearch = e.target.value || '';
-    renderImageList();
+    applyListFilterChange();
   };
   $('#lt-tag-filter-clear').onclick = () => {
     activeTagFilter = '';
     activeTagFilterLabel = '';
-    renderImageList();
+    applyListFilterChange();
     renderGlobalPanels({ syncTextarea: false });
   };
 
@@ -946,7 +1005,40 @@ export function mountLoraTaggerView(root) {
   $('#lt-single-textarea').oninput = () => {
     const it = items[activeIdx];
     if (running || !it) return;
-    it.tags = parseTagTokens($('#lt-single-textarea').value);
+    const prefixKeys = new Set(getPrefixTokens().map(normalizeTagKey));
+    const preservedHidden = [];
+    const seen = new Set();
+    for (const raw of it.tags) {
+      const key = normalizeTagKey(raw);
+      if (!key || seen.has(key)) continue;
+      if (removedSet.has(key) || prefixKeys.has(key)) {
+        seen.add(key);
+        preservedHidden.push(raw);
+      }
+    }
+    const typedTokens = parseTagTokens($('#lt-single-textarea').value);
+    const nextTags = [...preservedHidden];
+    const blocked = [];
+    for (const t of typedTokens) {
+      const key = normalizeTagKey(t);
+      if (!key) continue;
+      if (removedSet.has(key)) {
+        blocked.push(t);
+        continue;
+      }
+      if (!seen.has(key)) {
+        seen.add(key);
+        nextTags.push(t);
+      }
+    }
+    const blockedEl = $('#lt-single-blocked-hint');
+    if (blocked.length) {
+      blockedEl.style.display = '';
+      blockedEl.textContent = `已忽略右侧全局删除列表中的标签：${blocked.join(', ')}（如需保留请先在右侧恢复）`;
+    } else {
+      blockedEl.style.display = 'none';
+    }
+    it.tags = nextTags;
     if (it.state !== 'done' && it.tags.length) it.state = 'done';
     renderImageList();
     renderSingleEditor({ syncTextarea: false });
@@ -1004,7 +1096,8 @@ export function mountLoraTaggerView(root) {
     for (const t of allTags) {
       if (!keptKeys.has(t.key)) removedSet.add(t.key);
     }
-    refreshAll({ syncSingleTextarea: true, syncGlobalTextarea: true });
+    globalTextPending = false;
+    refreshAll({ syncSingleTextarea: true, syncGlobalTextarea: true, forceGlobalTextarea: true });
     toast(`已标记删除 ${removedSet.size} 个标签（保留 ${allTags.length - removedSet.size} 个）`, 'ok');
   };
 
@@ -1013,7 +1106,8 @@ export function mountLoraTaggerView(root) {
   const restoreAllRemoved = () => {
     if (running || !removedSet.size) return;
     removedSet.clear();
-    refreshAll({ syncSingleTextarea: true, syncGlobalTextarea: true });
+    globalTextPending = false;
+    refreshAll({ syncSingleTextarea: true, syncGlobalTextarea: true, forceGlobalTextarea: true });
     toast('已恢复全部全局删除标签', 'ok');
   };
   $('#lt-restore-text').onclick = restoreAllRemoved;
@@ -1048,6 +1142,11 @@ export function mountLoraTaggerView(root) {
   $('#lt-commit-all').onclick = commitAll;
 
   listen('tagger:lora-item', (e) => {
+    if (pendingClearRemovedOnStart) {
+      pendingClearRemovedOnStart = false;
+      removedSet.clear();
+      globalTextPending = false;
+    }
     const u = e.payload;
     const idx = items.findIndex((x) => x.path.toLowerCase() === u.path.toLowerCase());
     if (idx >= 0) {
