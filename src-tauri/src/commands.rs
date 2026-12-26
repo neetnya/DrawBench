@@ -13,8 +13,10 @@ use crate::modules::collage::engine::{run_collage_blocking, scan_model_dirs};
 use crate::modules::collage::models::{CollageRunRequest, CollageSettings, CollageSummary};
 use crate::modules::gacha::engine::{get_combo_catalog, roll as gacha_roll};
 use crate::modules::gacha::models::{GachaComboCatalog, GachaOptions, GachaRunOutcome};
-use crate::modules::metadata::models::ImageTagInfo;
-use crate::modules::metadata::{inspect_image, scan_folder_metadata};
+use crate::modules::metadata::models::{
+    ImageTagInfo, PositiveTxtExportItem, PositiveTxtExportSummary,
+};
+use crate::modules::metadata::{export_positive_txts, inspect_image, scan_folder_metadata};
 use crate::modules::quicksearch::{
     build_address, is_valid_template, is_web_address, QuickSearchSettings,
 };
@@ -273,6 +275,17 @@ pub async fn metadata_scan_folder(
     tokio::task::spawn_blocking(move || scan_folder_metadata(Path::new(&folder), recursive))
         .await
         .map_err(|e| format!("扫描目录失败：{e}"))
+}
+
+#[tauri::command]
+pub async fn metadata_export_positive_txts(
+    items: Vec<PositiveTxtExportItem>,
+    overwrite: Option<bool>,
+) -> Result<PositiveTxtExportSummary, String> {
+    let should_overwrite = overwrite.unwrap_or(true);
+    tokio::task::spawn_blocking(move || export_positive_txts(&items, should_overwrite))
+        .await
+        .map_err(|e| format!("导出同名 .txt 失败：{e}"))
 }
 
 // =========================================================================

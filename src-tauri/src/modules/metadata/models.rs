@@ -38,3 +38,20 @@ pub struct ImageTagInfo {
     pub parameters: GenerationParameters,
     pub error: Option<String>,
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PositiveTxtExportItem {
+    pub file_path: String,
+    pub positive_prompt: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PositiveTxtExportSummary {
+    pub saved: usize,
+    pub skipped_empty: usize,
+    pub skipped_existing: usize,
+    pub failed: usize,
+    pub errors: Vec<String>,
+}

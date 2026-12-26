@@ -70,6 +70,7 @@ pub fn run() {
             // Metadata
             commands::metadata_inspect_file,
             commands::metadata_scan_folder,
+            commands::metadata_export_positive_txts,
             // Tagger
             commands::tagger_get_settings,
             commands::tagger_save_settings,

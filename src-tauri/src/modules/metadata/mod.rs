@@ -82,3 +82,48 @@ pub fn scan_folder_metadata(folder: &Path, recursive: bool) -> Vec<ImageTagInfo>
     );
     files.iter().map(|p| inspect_image(p)).collect()
 }
+
+pub fn export_positive_txts(
+    items: &[models::PositiveTxtExportItem],
+    overwrite: bool,
+) -> models::PositiveTxtExportSummary {
+    let mut saved = 0usize;
+    let mut skipped_empty = 0usize;
+    let mut skipped_existing = 0usize;
+    let mut failed = 0usize;
+    let mut errors = Vec::new();
+
+    for item in items {
+        let content = item.positive_prompt.trim();
+        if content.is_empty() {
+            skipped_empty += 1;
+            continue;
+        }
+        let img_path = Path::new(&item.file_path);
+        if item.file_path.trim().is_empty() || img_path.is_dir() {
+            failed += 1;
+            errors.push(format!("无效图片路径：{}", item.file_path));
+            continue;
+        }
+        let txt_path = img_path.with_extension("txt");
+        if !overwrite && txt_path.exists() {
+            skipped_existing += 1;
+            continue;
+        }
+        match std::fs::write(&txt_path, content.as_bytes()) {
+            Ok(()) => saved += 1,
+            Err(e) => {
+                failed += 1;
+                errors.push(format!("{}: {e}", txt_path.display()));
+            }
+        }
+    }
+
+    models::PositiveTxtExportSummary {
+        saved,
+        skipped_empty,
+        skipped_existing,
+        failed,
+        errors,
+    }
+}

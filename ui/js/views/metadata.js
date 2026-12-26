@@ -23,6 +23,7 @@ export function mountMetadataView(root) {
       <button id="m-browse" class="btn">浏览…</button>
       <button id="m-open-file" class="btn">打开图片</button>
       <button id="m-scan" class="btn btn-primary">读取全部</button>
+      <button id="m-export-all-txt" class="btn" disabled title="为列表中所有含正向提示词的图片生成同名 .txt（UTF-8，覆盖写入）">批量导出 .txt</button>
       <label class="check-label"><input id="m-rec" type="checkbox" checked />包含子目录</label>
     </div>
 
@@ -66,6 +67,7 @@ export function mountMetadataView(root) {
           <div class="card-head">
             <span class="card-title">正向提示词</span>
             <div class="row">
+              <button id="m-save-txt" class="btn btn-sm btn-soft" disabled title="将当前图片正向提示词保存为同名 .txt（UTF-8，覆盖写入）">保存 .txt</button>
               <button id="m-copy-pos" class="btn btn-sm">复制</button>
               <button id="m-send-pos" class="btn btn-sm">发送到</button>
               <button id="m-append-pos" class="btn btn-sm">追加到</button>
@@ -154,6 +156,7 @@ export function mountMetadataView(root) {
     });
 
     $('#m-list-info').textContent = `共 ${shown} / ${items.length} 张`;
+    $('#m-export-all-txt').disabled = !items.some((x) => (x.parameters?.positivePrompt || '').trim());
   }
 
   function selectItem(idx) {
@@ -170,6 +173,7 @@ export function mountMetadataView(root) {
       $('#m-neg').value = '';
       $('#m-param-rows').innerHTML = '';
       $('#m-import-wf').style.display = 'none';
+      $('#m-save-txt').disabled = true;
       return;
     }
 
@@ -190,6 +194,7 @@ export function mountMetadataView(root) {
 
     $('#m-pos').value = p.positivePrompt || '';
     $('#m-neg').value = p.negativePrompt || '';
+    $('#m-save-txt').disabled = !(p.positivePrompt || '').trim();
     $('#m-import-wf').style.display = p.promptJson ? '' : 'none';
 
     const rows = [];
@@ -313,6 +318,57 @@ export function mountMetadataView(root) {
     $('#m-status').textContent = '已清空列表';
   };
   $('#m-filter').oninput = renderList;
+
+  $('#m-save-txt').onclick = async () => {
+    const it = items[activeIdx];
+    const prompt = ($('#m-pos').value || '').trim();
+    if (!it || !prompt) {
+      toast('当前图片没有正向提示词', 'error');
+      return;
+    }
+    try {
+      const res = await invoke('metadata_export_positive_txts', {
+        items: [{ filePath: it.filePath, positivePrompt: prompt }],
+        overwrite: true,
+      });
+      if (res.failed > 0) {
+        const errMsg = res.errors?.[0] || '写入失败';
+        toast(`保存失败：${errMsg}`, 'error');
+        return;
+      }
+      const txtName = it.fileName.replace(/\.[^.]+$/, '') + '.txt';
+      $('#m-status').textContent = `已保存同名文件：${txtName}`;
+      toast(`已保存同名文件：${txtName}`, 'ok');
+    } catch (err) {
+      toast(`保存失败：${err}`, 'error');
+    }
+  };
+
+  $('#m-export-all-txt').onclick = async () => {
+    if (!items.length) return;
+    const btn = $('#m-export-all-txt');
+    btn.disabled = true;
+    try {
+      const payload = items.map((it) => ({
+        filePath: it.filePath,
+        positivePrompt: it.parameters?.positivePrompt || '',
+      }));
+      const res = await invoke('metadata_export_positive_txts', {
+        items: payload,
+        overwrite: true,
+      });
+      const parts = [`已写入 ${res.saved} 个同名 .txt`];
+      if (res.skippedEmpty > 0) parts.push(`跳过 ${res.skippedEmpty} 张无正向词`);
+      if (res.failed > 0) parts.push(`失败 ${res.failed} 个`);
+      const msg = parts.join('，');
+      $('#m-status').textContent = msg;
+      toast(msg, res.failed > 0 ? 'error' : 'ok');
+    } catch (err) {
+      toast(`批量导出失败：${err}`, 'error');
+    } finally {
+      btn.disabled = !items.some((x) => (x.parameters?.positivePrompt || '').trim());
+    }
+  };
 
   $('#m-copy-pos').onclick = async () => {
     if ($('#m-pos').value) {
