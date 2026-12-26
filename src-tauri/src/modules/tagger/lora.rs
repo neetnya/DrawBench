@@ -44,17 +44,35 @@ pub fn format_anima_tag(raw: &str) -> String {
     }
 }
 
-/// 将逗号分隔的标签文本解析为去重保序的标签列表。
+/// 与前端 `normalizeTagKey` 完全一致的归一化键：
+/// 去除首尾空白、反转义 `\(` `\)`、转小写，非 `score_` 标签将下划线转空格。
+pub fn normalize_tag_key(raw: &str) -> String {
+    let normalized = raw
+        .trim()
+        .replace(r"\(", "(")
+        .replace(r"\)", ")")
+        .to_lowercase();
+    if normalized.is_empty() {
+        return String::new();
+    }
+    if normalized.starts_with("score_") {
+        normalized
+    } else {
+        normalized.replace('_', " ")
+    }
+}
+
+/// 将逗号/中文逗号/换行分隔的标签文本解析为去重保序的标签列表。
 pub fn parse_caption_tags(text: &str) -> Vec<String> {
     let mut seen = HashSet::new();
     let mut out = Vec::new();
-    for part in text.split(',') {
+    for part in text.split([',', '，', '\r', '\n']) {
         let cleaned = part.trim();
         if cleaned.is_empty() {
             continue;
         }
-        let key = cleaned.to_ascii_lowercase();
-        if seen.insert(key) {
+        let key = normalize_tag_key(cleaned);
+        if !key.is_empty() && seen.insert(key) {
             out.push(cleaned.to_string());
         }
     }
@@ -115,7 +133,7 @@ pub fn commit_lora_captions(
 ) -> LoraSaveSummary {
     let removed_set: HashSet<String> = removed_tags
         .iter()
-        .map(|t| t.trim().to_ascii_lowercase())
+        .map(|t| normalize_tag_key(t))
         .filter(|t| !t.is_empty())
         .collect();
 
@@ -131,8 +149,8 @@ pub fn commit_lora_captions(
         let mut seen: HashSet<String> = HashSet::new();
 
         for p in &prefix_tokens {
-            let key = p.to_ascii_lowercase();
-            if seen.insert(key) {
+            let key = normalize_tag_key(p);
+            if !key.is_empty() && seen.insert(key) {
                 final_tags.push(p.clone());
             }
         }
@@ -142,8 +160,8 @@ pub fn commit_lora_captions(
             if t.is_empty() {
                 continue;
             }
-            let key = t.to_ascii_lowercase();
-            if removed_set.contains(&key) {
+            let key = normalize_tag_key(t);
+            if key.is_empty() || removed_set.contains(&key) {
                 continue;
             }
             if seen.insert(key) {
@@ -169,5 +187,56 @@ pub fn commit_lora_captions(
         failed,
         failed_paths,
         errors,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalize_tag_key_matches_frontend() {
+        assert_eq!(normalize_tag_key("blue_hair"), "blue hair");
+        assert_eq!(normalize_tag_key(r"foo_\(bar\)"), "foo (bar)");
+        assert_eq!(normalize_tag_key("score_7_up"), "score_7_up");
+        assert_eq!(normalize_tag_key("  1GIRL  "), "1girl");
+    }
+
+    #[test]
+    fn parse_caption_tags_handles_chinese_comma_and_dedupes() {
+        let tags = parse_caption_tags("my_char，1girl, my char\nblue_hair, blue hair");
+        assert_eq!(tags, vec!["my_char", "1girl", "blue_hair"]);
+    }
+
+    #[test]
+    fn commit_lora_captions_removes_normalized_underscores_and_dedupes_prefix() {
+        let dir = std::env::temp_dir().join(format!(
+            "drawbench_lora_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::create_dir_all(&dir);
+        let img = dir.join("sample.png");
+        let txt = dir.join("sample.txt");
+
+        let summary = commit_lora_captions(
+            &[LoraCaptionSaveItem {
+                path: img.to_string_lossy().to_string(),
+                tags: vec![
+                    "blue_hair".into(),
+                    r"foo_\(bar\)".into(),
+                    "my_char".into(),
+                    "1girl".into(),
+                ],
+            }],
+            &["blue hair".into(), "foo (bar)".into()],
+            "my char，score_7",
+        );
+
+        assert_eq!(summary.saved, 1);
+        assert_eq!(summary.failed, 0);
+        let written = fs::read_to_string(&txt).unwrap();
+        assert_eq!(written, "my char, score_7, 1girl");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
