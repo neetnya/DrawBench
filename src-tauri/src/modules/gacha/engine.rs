@@ -42,35 +42,58 @@ fn default_pick() -> i32 {
     1
 }
 
+struct PoolConfig {
+    pick: i32,
+    pick_min: Option<i32>,
+    pick_max: Option<i32>,
+    both: bool,
+    trigger_probability: Option<f64>,
+    rare_probability: Option<f64>,
+}
+
 struct CompiledPool {
-    raw: RatingPoolRaw,
+    config: PoolConfig,
     sfw_all: Vec<String>,
-    sfw_single: Vec<String>,
+    sfw_single: Option<Vec<String>>,
     nsfw_all: Vec<String>,
-    nsfw_single: Vec<String>,
+    nsfw_single: Option<Vec<String>>,
     merged_all: Vec<String>,
-    merged_single: Vec<String>,
+    merged_single: Option<Vec<String>>,
     extra_draw_on: Option<HashSet<String>>,
     weights_ci: Option<HashMap<String, i32>>,
 }
 
 impl CompiledPool {
     fn new(raw: RatingPoolRaw, multi_person_ci: &HashSet<String>) -> Self {
-        let sfw_all = raw.sfw.clone().unwrap_or_default();
-        let nsfw_all = raw.nsfw.clone().unwrap_or_default();
-        let sfw_single = filter_single(&sfw_all, multi_person_ci);
-        let nsfw_single = filter_single(&nsfw_all, multi_person_ci);
+        let config = PoolConfig {
+            pick: raw.pick,
+            pick_min: raw.pick_min,
+            pick_max: raw.pick_max,
+            both: raw.both,
+            trigger_probability: raw.trigger_probability,
+            rare_probability: raw.rare_probability,
+        };
+        let sfw_all = raw.sfw.unwrap_or_default();
+        let nsfw_all = raw.nsfw.unwrap_or_default();
+        let sfw_single = filter_single_opt(&sfw_all, multi_person_ci);
+        let nsfw_single = filter_single_opt(&nsfw_all, multi_person_ci);
         let merged_all = merge_both(&sfw_all, &nsfw_all);
-        let merged_single = merge_both(&sfw_single, &nsfw_single);
-        let extra_draw_on = raw.extra_draw_on.as_ref().filter(|v| !v.is_empty()).map(|v| {
-            v.iter().map(|s| s.to_ascii_lowercase()).collect()
+        let merged_single = if sfw_single.is_some() || nsfw_single.is_some() {
+            let sfw_ref = sfw_single.as_deref().unwrap_or(&sfw_all);
+            let nsfw_ref = nsfw_single.as_deref().unwrap_or(&nsfw_all);
+            Some(merge_both(sfw_ref, nsfw_ref))
+        } else {
+            None
+        };
+        let extra_draw_on = raw.extra_draw_on.filter(|v| !v.is_empty()).map(|v| {
+            v.into_iter().map(|s| s.to_ascii_lowercase()).collect()
         });
-        let weights_ci = raw.weights.as_ref().filter(|m| !m.is_empty()).map(|m| {
-            m.iter().map(|(k, &v)| (k.to_ascii_lowercase(), v)).collect()
+        let weights_ci = raw.weights.filter(|m| !m.is_empty()).map(|m| {
+            m.into_iter().map(|(k, v)| (k.to_ascii_lowercase(), v)).collect()
         });
 
         Self {
-            raw,
+            config,
             sfw_all,
             sfw_single,
             nsfw_all,
@@ -86,13 +109,13 @@ impl CompiledPool {
         let sfw: &[String] = if allow_multi {
             &self.sfw_all
         } else {
-            &self.sfw_single
+            self.sfw_single.as_deref().unwrap_or(&self.sfw_all)
         };
         let nsfw: &[String] = if include_nsfw {
             if allow_multi {
                 &self.nsfw_all
             } else {
-                &self.nsfw_single
+                self.nsfw_single.as_deref().unwrap_or(&self.nsfw_all)
             }
         } else {
             &[]
@@ -105,13 +128,13 @@ impl CompiledPool {
             return if has_sfw { vec![sfw] } else { vec![] };
         }
 
-        if self.raw.both && has_sfw && has_nsfw {
+        if self.config.both && has_sfw && has_nsfw {
             vec![sfw, nsfw]
         } else if has_sfw && has_nsfw {
             vec![if allow_multi {
                 &self.merged_all
             } else {
-                &self.merged_single
+                self.merged_single.as_deref().unwrap_or(&self.merged_all)
             }]
         } else if has_sfw {
             vec![sfw]
@@ -196,12 +219,17 @@ fn load_bank(path: &Path) -> Result<Arc<CompiledBank>, String> {
     Ok(arc)
 }
 
-fn load_required_sfw(path: &Path, module: &str, sub: &str) -> Result<Vec<String>, String> {
+fn load_required_sfw_bank(
+    path: &Path,
+    module: &str,
+    sub: &str,
+) -> Result<Arc<CompiledBank>, String> {
     let bank = load_bank(path)?;
-    if let Some(pool) = bank.get_pool(module, sub) {
-        if !pool.sfw_all.is_empty() {
-            return Ok(pool.sfw_all.clone());
-        }
+    if bank
+        .get_pool(module, sub)
+        .is_some_and(|pool| !pool.sfw_all.is_empty())
+    {
+        return Ok(bank);
     }
     Err(format!("词池 {module}.{sub}.sfw 缺失或为空。"))
 }
@@ -225,27 +253,31 @@ pub fn get_combo_catalog(engine_dir: &Path) -> GachaComboCatalog {
     let bank_path = engine_dir.join(BANK_FILE_NAME);
     let bank = load_bank(&bank_path).ok();
 
-    let hair_tags: Vec<String> = bank
+    let hair_lengths = match bank
         .as_ref()
         .and_then(|b| b.get_pool("hair", "hair_length"))
         .filter(|p| !p.sfw_all.is_empty())
-        .map(|p| p.sfw_all.clone())
-        .unwrap_or_else(|| fallback_hair.iter().map(|s| s.to_string()).collect());
+    {
+        Some(p) => build_combo_list(&p.sfw_all),
+        None => build_combo_list(&fallback_hair),
+    };
 
-    let breast_tags: Vec<String> = bank
+    let breasts_sizes = match bank
         .as_ref()
         .and_then(|b| b.get_pool("body_parts", "breasts_size"))
         .filter(|p| !p.sfw_all.is_empty())
-        .map(|p| p.sfw_all.clone())
-        .unwrap_or_else(|| fallback_breasts.iter().map(|s| s.to_string()).collect());
+    {
+        Some(p) => build_combo_list(&p.sfw_all),
+        None => build_combo_list(&fallback_breasts),
+    };
 
     GachaComboCatalog {
-        hair_lengths: build_combo_list(&hair_tags),
-        breasts_sizes: build_combo_list(&breast_tags),
+        hair_lengths,
+        breasts_sizes,
     }
 }
 
-fn build_combo_list(tags: &[String]) -> Vec<ComboOption> {
+fn build_combo_list<S: AsRef<str>>(tags: &[S]) -> Vec<ComboOption> {
     let mut items = vec![
         ComboOption {
             value: NONE_CHOICE.into(),
@@ -257,7 +289,8 @@ fn build_combo_list(tags: &[String]) -> Vec<ComboOption> {
         },
     ];
     for t in tags {
-        let label = match t.to_ascii_lowercase().as_str() {
+        let raw = t.as_ref();
+        let label = match raw.to_ascii_lowercase().as_str() {
             "short_hair" => "短发",
             "medium_hair" => "中长发",
             "long_hair" => "长发",
@@ -268,10 +301,10 @@ fn build_combo_list(tags: &[String]) -> Vec<ComboOption> {
             "large_breasts" => "巨乳",
             "huge_breasts" => "爆乳",
             "gigantic_breasts" => "超巨乳",
-            _ => t.as_str(),
+            _ => raw,
         };
         items.push(ComboOption {
-            value: t.clone(),
+            value: raw.to_string(),
             label: label.to_string(),
         });
     }
@@ -397,27 +430,36 @@ pub fn roll(options: &GachaOptions, engine_dir: &Path) -> GachaRunOutcome {
         Arc::new(CompiledBank::empty())
     };
 
-    let artists = if options.artist {
-        match load_required_sfw(&engine_dir.join("tagGroup_artists.json"), "artists", "artist") {
-            Ok(v) => Some(v),
+    let artists_bank = if options.artist {
+        match load_required_sfw_bank(&engine_dir.join("tagGroup_artists.json"), "artists", "artist")
+        {
+            Ok(b) => Some(b),
             Err(err) => return fail_outcome(err),
         }
     } else {
         None
     };
+    let artists: Option<&[String]> = artists_bank
+        .as_deref()
+        .and_then(|b| b.get_pool("artists", "artist"))
+        .map(|p| p.sfw_all.as_slice());
 
-    let characters = if options.character {
-        match load_required_sfw(
+    let characters_bank = if options.character {
+        match load_required_sfw_bank(
             &engine_dir.join("tagGroup_characters.json"),
             "characters",
             "character",
         ) {
-            Ok(v) => Some(v),
+            Ok(b) => Some(b),
             Err(err) => return fail_outcome(err),
         }
     } else {
         None
     };
+    let characters: Option<&[String]> = characters_bank
+        .as_deref()
+        .and_then(|b| b.get_pool("characters", "character"))
+        .map(|p| p.sfw_all.as_slice());
 
     let mut active_slots = Vec::new();
     for slot in &slots {
@@ -552,7 +594,7 @@ pub fn roll(options: &GachaOptions, engine_dir: &Path) -> GachaRunOutcome {
             add_used_tag(&mut state.used_ci, t);
         }
 
-        if let Some(artist_pool) = &artists {
+        if let Some(artist_pool) = artists {
             let picked = &artist_pool[rng.gen_range(0..artist_pool.len())];
             let artist = format!("@{}", escape_parens(picked.trim_start_matches('@')));
             add_used_tag(&mut state.used_ci, &artist);
@@ -560,7 +602,7 @@ pub fn roll(options: &GachaOptions, engine_dir: &Path) -> GachaRunOutcome {
             tags.push(artist);
         }
 
-        if let Some(char_pool) = &characters {
+        if let Some(char_pool) = characters {
             let character = draw_unique(char_pool, &state.used_ci, &mut rng, None, None);
             state.record("characters", "character", "角色", &character);
         }
@@ -574,18 +616,18 @@ pub fn roll(options: &GachaOptions, engine_dir: &Path) -> GachaRunOutcome {
             let Some(compiled) = compiled_opt else { continue };
             let trigger_prob = if slot.is_ears {
                 if options.ears_mode == EARS_RARE_CHOICE {
-                    compiled.raw.rare_probability.unwrap_or(DEFAULT_EARS_RARE_PROB)
+                    compiled.config.rare_probability.unwrap_or(DEFAULT_EARS_RARE_PROB)
                 } else {
                     1.0
                 }
             } else {
-                compiled.raw.trigger_probability.unwrap_or(1.0)
+                compiled.config.trigger_probability.unwrap_or(1.0)
             };
             if trigger_prob < 1.0 && rng.gen::<f64>() >= trigger_prob {
                 continue;
             }
 
-            let effective_pick = resolve_pick_count(&compiled.raw, &mut rng);
+            let effective_pick = resolve_pick_count(&compiled.config, &mut rng);
             let total_draws = if pools.len() == 1 {
                 effective_pick
             } else {
@@ -802,15 +844,23 @@ fn fail_outcome(msg: String) -> GachaRunOutcome {
     }
 }
 
-fn filter_single(source: &[String], multi_person_ci: &HashSet<String>) -> Vec<String> {
+fn filter_single_opt(source: &[String], multi_person_ci: &HashSet<String>) -> Option<Vec<String>> {
     if source.is_empty() || multi_person_ci.is_empty() {
-        return source.to_vec();
+        return None;
     }
-    source
+    if !source
         .iter()
-        .filter(|t| !multi_person_ci.contains(&t.to_ascii_lowercase()))
-        .cloned()
-        .collect()
+        .any(|t| multi_person_ci.contains(&t.to_ascii_lowercase()))
+    {
+        return None;
+    }
+    Some(
+        source
+            .iter()
+            .filter(|t| !multi_person_ci.contains(&t.to_ascii_lowercase()))
+            .cloned()
+            .collect(),
+    )
 }
 
 fn merge_both(sfw: &[String], nsfw: &[String]) -> Vec<String> {
@@ -823,7 +873,7 @@ fn merge_both(sfw: &[String], nsfw: &[String]) -> Vec<String> {
     out
 }
 
-fn resolve_pick_count(pool: &RatingPoolRaw, rng: &mut impl Rng) -> usize {
+fn resolve_pick_count(pool: &PoolConfig, rng: &mut impl Rng) -> usize {
     if let (Some(pmin), Some(pmax)) = (pool.pick_min, pool.pick_max) {
         let min = pmin.clamp(1, 8);
         let max = pmax.clamp(min, 8);
@@ -1016,5 +1066,117 @@ fn append_fixed_tags(source: &[String], target: &mut Vec<String>, suppress_one_g
             continue;
         }
         target.push(part.clone());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_raw(sfw: &[&str], nsfw: &[&str], multi_person: &[&str]) -> RatingPoolRaw {
+        RatingPoolRaw {
+            sfw: Some(sfw.iter().map(|s| s.to_string()).collect()),
+            nsfw: if nsfw.is_empty() {
+                None
+            } else {
+                Some(nsfw.iter().map(|s| s.to_string()).collect())
+            },
+            pick: 1,
+            pick_min: None,
+            pick_max: None,
+            both: false,
+            trigger_probability: None,
+            rare_probability: None,
+            weights: None,
+            multi_person: if multi_person.is_empty() {
+                None
+            } else {
+                Some(multi_person.iter().map(|s| s.to_string()).collect())
+            },
+            extra_draw_on: None,
+        }
+    }
+
+    #[test]
+    fn compiled_pool_skips_single_clone_without_multi_person() {
+        let mp = HashSet::new();
+        let pool = CompiledPool::new(make_raw(&["a", "b"], &["c"], &[]), &mp);
+        assert!(pool.sfw_single.is_none());
+        assert!(pool.nsfw_single.is_none());
+        assert!(pool.merged_single.is_none());
+        assert_eq!(pool.select_pools(false, false), vec![&pool.sfw_all[..]]);
+        assert_eq!(pool.select_pools(true, false), vec![&pool.merged_all[..]]);
+    }
+
+    #[test]
+    fn compiled_pool_filters_multi_person_when_present() {
+        let mp: HashSet<String> = ["hug".into()].into_iter().collect();
+        let pool = CompiledPool::new(make_raw(&["solo_pose", "hug"], &["nsfw_pose"], &["hug"]), &mp);
+        assert!(pool.sfw_single.is_some());
+        assert!(pool.nsfw_single.is_none());
+        assert!(pool.merged_single.is_some());
+
+        let single_sfw = pool.select_pools(false, false);
+        assert_eq!(single_sfw, vec![&["solo_pose".to_string()][..]]);
+        let all_sfw = pool.select_pools(false, true);
+        assert_eq!(all_sfw[0].len(), 2);
+
+        let single_merged = pool.select_pools(true, false);
+        assert_eq!(
+            single_merged,
+            vec![&["solo_pose".to_string(), "nsfw_pose".to_string()][..]]
+        );
+    }
+
+    #[test]
+    fn roll_borrows_cached_artist_and_character_banks() {
+        let dir = std::env::temp_dir().join(format!(
+            "drawbench_gacha_test_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("tagGroup_artists.json"),
+            r#"{"artists":{"artist":{"sfw":["foo_(bar)"]}}}"#,
+        )
+        .unwrap();
+        fs::write(
+            dir.join("tagGroup_characters.json"),
+            r#"{"characters":{"character":{"sfw":["alice_(wonderland)"]}}}"#,
+        )
+        .unwrap();
+
+        let opts = GachaOptions {
+            artist: true,
+            character: true,
+            hair_color: false,
+            selected_hair_length: NONE_CHOICE.into(),
+            hair_styles: false,
+            eyes: false,
+            face_and_expression: false,
+            ears_mode: NONE_CHOICE.into(),
+            selected_breasts_size: NONE_CHOICE.into(),
+            body_details: false,
+            attire_mode: NONE_CHOICE.into(),
+            legwear: false,
+            footwear: false,
+            no_shoes: false,
+            accessories: false,
+            action_mode: NONE_CHOICE.into(),
+            scene_mode: NONE_CHOICE.into(),
+            ..GachaOptions::default()
+        };
+
+        let out1 = roll(&opts, &dir);
+        let out2 = roll(&opts, &dir);
+        assert!(out1.ok);
+        assert!(out2.ok);
+        assert_eq!(
+            out1.items[0].prompt_text,
+            r"@foo_\(bar\), 1girl, solo, alice \(wonderland\)"
+        );
+        assert_eq!(out1.items[0].prompt_text, out2.items[0].prompt_text);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
