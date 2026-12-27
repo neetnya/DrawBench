@@ -78,11 +78,19 @@ impl CompiledPool {
         let nsfw_all = raw.nsfw.unwrap_or_default();
         let sfw_single = filter_single_opt(&sfw_all, multi_person_ci);
         let nsfw_single = filter_single_opt(&nsfw_all, multi_person_ci);
-        let merged_all = merge_both(&sfw_all, &nsfw_all);
-        let merged_single = if sfw_single.is_some() || nsfw_single.is_some() {
+        let merged_all = if config.both {
+            Vec::new()
+        } else {
+            merge_both(&sfw_all, &nsfw_all)
+        };
+        let merged_single = if !config.both && (sfw_single.is_some() || nsfw_single.is_some()) {
             let sfw_ref = sfw_single.as_deref().unwrap_or(&sfw_all);
             let nsfw_ref = nsfw_single.as_deref().unwrap_or(&nsfw_all);
-            Some(merge_both(sfw_ref, nsfw_ref))
+            if sfw_ref.is_empty() || nsfw_ref.is_empty() {
+                None
+            } else {
+                Some(merge_both(sfw_ref, nsfw_ref))
+            }
         } else {
             None
         };
@@ -167,7 +175,8 @@ impl CompiledBank {
     }
 }
 
-type BankCacheMap = HashMap<PathBuf, (SystemTime, Arc<CompiledBank>)>;
+type BankCacheKey = (SystemTime, u64);
+type BankCacheMap = HashMap<PathBuf, (BankCacheKey, Arc<CompiledBank>)>;
 
 fn bank_cache() -> &'static Mutex<BankCacheMap> {
     static CACHE: OnceLock<Mutex<BankCacheMap>> = OnceLock::new();
@@ -178,15 +187,19 @@ fn load_bank(path: &Path) -> Result<Arc<CompiledBank>, String> {
     if !path.is_file() {
         return Err(format!("找不到词库文件：{}", path.display()));
     }
-    let mtime = fs::metadata(path)
-        .and_then(|m| m.modified())
+    let meta = fs::metadata(path).ok();
+    let mtime = meta
+        .as_ref()
+        .and_then(|m| m.modified().ok())
         .unwrap_or(SystemTime::UNIX_EPOCH);
+    let file_len = meta.map(|m| m.len()).unwrap_or(0);
+    let stamp: BankCacheKey = (mtime, file_len);
 
-    let canonical = path.to_path_buf();
+    let cache_key = path.to_path_buf();
     {
         let cache = bank_cache().lock();
-        if let Some((cached_time, bank)) = cache.get(&canonical) {
-            if *cached_time == mtime {
+        if let Some((cached_stamp, bank)) = cache.get(&cache_key) {
+            if *cached_stamp == stamp {
                 return Ok(bank.clone());
             }
         }
@@ -216,7 +229,7 @@ fn load_bank(path: &Path) -> Result<Arc<CompiledBank>, String> {
     }
 
     let arc = Arc::new(bank);
-    bank_cache().lock().insert(canonical, (mtime, arc.clone()));
+    bank_cache().lock().insert(cache_key, (stamp, arc.clone()));
     Ok(arc)
 }
 
@@ -696,37 +709,43 @@ pub fn roll(options: &GachaOptions, engine_dir: &Path) -> GachaRunOutcome {
                     effective_pick.max(pools.len())
                 };
 
+                let mut drew_any = false;
                 for k in 0..total_draws {
                     let pool = pools[k % pools.len()];
-                    let raw_tag = draw_unique(
+                    let Some(raw_tag) = draw_unique(
                         pool,
                         &self.used_ci,
                         rng,
                         compiled.weights_ci.as_ref(),
                         compat_exclusions.as_ref(),
-                    );
+                        None,
+                    ) else {
+                        continue;
+                    };
+                    drew_any = true;
                     self.record(slot.module, slot.sub, slot.label, &raw_tag);
 
                     if let Some(extra_set) = &compiled.extra_draw_on {
                         if extra_set.contains(&raw_tag.to_ascii_lowercase()) {
-                            let merged_exclude: HashSet<String>;
-                            let extra_excl = if let Some(compat) = &compat_exclusions {
-                                merged_exclude = extra_set.union(compat).cloned().collect();
-                                Some(&merged_exclude)
-                            } else {
-                                Some(extra_set)
-                            };
-                            let extra = draw_unique(
+                            if let Some(extra) = draw_unique(
                                 pool,
                                 &self.used_ci,
                                 rng,
                                 compiled.weights_ci.as_ref(),
-                                extra_excl,
-                            );
-                            let lbl = format!("{}（额外）", slot.label);
-                            self.record(slot.module, slot.sub, &lbl, &extra);
+                                compat_exclusions.as_ref(),
+                                Some(extra_set),
+                            ) {
+                                let lbl = format!("{}（额外）", slot.label);
+                                self.record(slot.module, slot.sub, &lbl, &extra);
+                            }
                         }
                     }
+                }
+                if !drew_any {
+                    self.log_lines.push(format!(
+                        "[{}.{}] {}：已跳过（无可用兼容词条）",
+                        slot.module, slot.sub, slot.label
+                    ));
                 }
             }
         }
@@ -760,8 +779,11 @@ pub fn roll(options: &GachaOptions, engine_dir: &Path) -> GachaRunOutcome {
         }
 
         if let Some(char_pool) = characters {
-            let character = draw_unique(char_pool, &state.used_ci, &mut rng, None, None);
-            state.record("characters", "character", "角色", &character);
+            if let Some(character) =
+                draw_unique(char_pool, &state.used_ci, &mut rng, None, None, None)
+            {
+                state.record("characters", "character", "角色", &character);
+            }
         }
 
         // 1. 人物外貌（发色/发长/发型/眼部/表情/兽耳/胸围/细节）
@@ -790,36 +812,42 @@ pub fn roll(options: &GachaOptions, engine_dir: &Path) -> GachaRunOutcome {
 
             if mode == OUTFITS_CHOICE && !outfits_lists.is_empty() {
                 let pool = outfits_lists[rng.gen_range(0..outfits_lists.len())];
-                let tag = draw_unique(
+                if let Some(tag) = draw_unique(
                     pool,
                     &state.used_ci,
                     &mut rng,
                     outfits_p.and_then(|p| p.weights_ci.as_ref()),
                     None,
-                );
-                state.record("attire_and_accessories", "outfits", "套装", &tag);
+                    None,
+                ) {
+                    state.record("attire_and_accessories", "outfits", "套装", &tag);
+                }
             } else if mode == TOPS_BOTTOMS_CHOICE {
                 if !tops_lists.is_empty() {
                     let pool = tops_lists[rng.gen_range(0..tops_lists.len())];
-                    let tag = draw_unique(
+                    if let Some(tag) = draw_unique(
                         pool,
                         &state.used_ci,
                         &mut rng,
                         tops_p.and_then(|p| p.weights_ci.as_ref()),
                         None,
-                    );
-                    state.record("attire_and_accessories", "tops", "上衣", &tag);
+                        None,
+                    ) {
+                        state.record("attire_and_accessories", "tops", "上衣", &tag);
+                    }
                 }
                 if !bottoms_lists.is_empty() {
                     let pool = bottoms_lists[rng.gen_range(0..bottoms_lists.len())];
-                    let tag = draw_unique(
+                    if let Some(tag) = draw_unique(
                         pool,
                         &state.used_ci,
                         &mut rng,
                         bottoms_p.and_then(|p| p.weights_ci.as_ref()),
                         None,
-                    );
-                    state.record("attire_and_accessories", "bottoms", "下装", &tag);
+                        None,
+                    ) {
+                        state.record("attire_and_accessories", "bottoms", "下装", &tag);
+                    }
                 }
             }
         }
@@ -847,28 +875,28 @@ pub fn roll(options: &GachaOptions, engine_dir: &Path) -> GachaRunOutcome {
 
             if mode == LOCATIONS_CHOICE && !locations_lists.is_empty() {
                 let pool = locations_lists[rng.gen_range(0..locations_lists.len())];
-                let tag = draw_unique(
+                if let Some(tag) = draw_unique(
                     pool,
                     &state.used_ci,
                     &mut rng,
                     locations_p.and_then(|p| p.weights_ci.as_ref()),
                     None,
-                );
-                if !tag.is_empty() {
+                    None,
+                ) {
                     state.update_ctx("scene_and_composition", "locations", &tag);
                     add_used_tag(&mut state.used_ci, &tag);
                     pending_scene = Some(("locations", "地点环境", tag));
                 }
             } else if mode == BACKGROUNDS_CHOICE && !backgrounds_lists.is_empty() {
                 let pool = backgrounds_lists[rng.gen_range(0..backgrounds_lists.len())];
-                let tag = draw_unique(
+                if let Some(tag) = draw_unique(
                     pool,
                     &state.used_ci,
                     &mut rng,
                     backgrounds_p.and_then(|p| p.weights_ci.as_ref()),
                     None,
-                );
-                if !tag.is_empty() {
+                    None,
+                ) {
                     state.update_ctx("scene_and_composition", "backgrounds", &tag);
                     add_used_tag(&mut state.used_ci, &tag);
                     pending_scene = Some(("backgrounds", "简单背景", tag));
@@ -902,25 +930,37 @@ pub fn roll(options: &GachaOptions, engine_dir: &Path) -> GachaRunOutcome {
             if mode == POSTURE_CHOICE && !posture_lists.is_empty() {
                 let pool = posture_lists[rng.gen_range(0..posture_lists.len())];
                 let excl = state.ctx.exclusions_for("pose_and_action", "posture");
-                let tag = draw_unique(
+                if let Some(tag) = draw_unique(
                     pool,
                     &state.used_ci,
                     &mut rng,
                     posture_p.and_then(|p| p.weights_ci.as_ref()),
                     excl.as_ref(),
-                );
-                state.record("pose_and_action", "posture", "全身姿势", &tag);
+                    None,
+                ) {
+                    state.record("pose_and_action", "posture", "全身姿势", &tag);
+                } else {
+                    state
+                        .log_lines
+                        .push("[pose_and_action.posture] 全身姿势：已跳过（无可用兼容词条）".into());
+                }
             } else if mode == GESTURES_CHOICE && !gestures_lists.is_empty() {
                 let pool = gestures_lists[rng.gen_range(0..gestures_lists.len())];
                 let excl = state.ctx.exclusions_for("pose_and_action", "gestures");
-                let tag = draw_unique(
+                if let Some(tag) = draw_unique(
                     pool,
                     &state.used_ci,
                     &mut rng,
                     gestures_p.and_then(|p| p.weights_ci.as_ref()),
                     excl.as_ref(),
-                );
-                state.record("pose_and_action", "gestures", "手势", &tag);
+                    None,
+                ) {
+                    state.record("pose_and_action", "gestures", "手势", &tag);
+                } else {
+                    state
+                        .log_lines
+                        .push("[pose_and_action.gestures] 手势：已跳过（无可用兼容词条）".into());
+                }
             }
         }
 
@@ -1031,38 +1071,64 @@ fn resolve_pick_count(pool: &PoolConfig, rng: &mut impl Rng) -> usize {
     pool.pick.clamp(1, 4) as usize
 }
 
+fn is_tag_excluded(
+    raw: &str,
+    exclude_static: Option<&HashSet<&str>>,
+    exclude_owned: Option<&HashSet<String>>,
+) -> bool {
+    if exclude_static.is_none() && exclude_owned.is_none() {
+        return false;
+    }
+    let lc = raw.to_ascii_lowercase();
+    let check_part = |part: &str| {
+        exclude_static.is_some_and(|s| s.contains(part))
+            || exclude_owned.is_some_and(|s| s.contains(part))
+    };
+    if check_part(&lc) {
+        return true;
+    }
+    if lc.contains(',') {
+        for part in lc.split(',') {
+            let trimmed = part.trim();
+            if !trimmed.is_empty() && check_part(trimmed) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn draw_unique(
     pool: &[String],
     used_ci: &HashSet<String>,
     rng: &mut impl Rng,
     weights_ci: Option<&HashMap<String, i32>>,
-    exclude_ci: Option<&HashSet<String>>,
-) -> String {
+    exclude_static: Option<&HashSet<&str>>,
+    exclude_owned: Option<&HashSet<String>>,
+) -> Option<String> {
     let count = pool.len();
     if count == 0 {
-        return String::new();
+        return None;
     }
 
     if weights_ci.map(|w| w.is_empty()).unwrap_or(true) {
         let attempts = REJECTION_ATTEMPTS.min(count);
         for _ in 0..attempts {
             let cand = &pool[rng.gen_range(0..count)];
-            if is_tag_used(used_ci, cand) {
+            if is_tag_used(used_ci, cand)
+                || is_tag_excluded(cand, exclude_static, exclude_owned)
+            {
                 continue;
             }
-            if exclude_ci.map(|s| s.contains(&cand.to_ascii_lowercase())).unwrap_or(false) {
-                continue;
-            }
-            return cand.clone();
+            return Some(cand.clone());
         }
 
         let mut selected: Option<&String> = None;
         let mut available = 0usize;
         for tag in pool {
-            if is_tag_used(used_ci, tag) {
-                continue;
-            }
-            if exclude_ci.map(|s| s.contains(&tag.to_ascii_lowercase())).unwrap_or(false) {
+            if is_tag_used(used_ci, tag)
+                || is_tag_excluded(tag, exclude_static, exclude_owned)
+            {
                 continue;
             }
             available += 1;
@@ -1070,22 +1136,17 @@ fn draw_unique(
                 selected = Some(tag);
             }
         }
-        return selected
-            .cloned()
-            .unwrap_or_else(|| pool[rng.gen_range(0..count)].clone());
+        return selected.cloned();
     }
 
     let weights = weights_ci.unwrap();
     let mut candidates: Vec<(&String, i32)> = Vec::with_capacity(count);
     let mut total_weight = 0i32;
     for tag in pool {
-        if is_tag_used(used_ci, tag) {
+        if is_tag_used(used_ci, tag) || is_tag_excluded(tag, exclude_static, exclude_owned) {
             continue;
         }
         let lc = tag.to_ascii_lowercase();
-        if exclude_ci.map(|s| s.contains(&lc)).unwrap_or(false) {
-            continue;
-        }
         let w = *weights.get(&lc).unwrap_or(&1);
         if w <= 0 {
             continue;
@@ -1095,20 +1156,20 @@ fn draw_unique(
     }
 
     if candidates.is_empty() {
-        return pool[rng.gen_range(0..count)].clone();
+        return None;
     }
     if candidates.len() == 1 || total_weight <= 0 {
-        return candidates[0].0.clone();
+        return Some(candidates[0].0.clone());
     }
 
     let mut roll = rng.gen_range(0..total_weight);
     for (tag, w) in &candidates {
         if roll < *w {
-            return (*tag).clone();
+            return Some((*tag).clone());
         }
         roll -= *w;
     }
-    candidates.last().unwrap().0.clone()
+    candidates.last().map(|(tag, _)| (*tag).clone())
 }
 
 fn add_used_tag(used: &mut HashSet<String>, raw: &str) {
@@ -1450,6 +1511,191 @@ mod tests {
         let res3 = roll(&opts3, &dir);
         assert!(res3.ok);
         assert!(res3.items[0].tags.contains(&"no shoes".to_string()));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn draw_unique_returns_none_when_exhausted_or_zero_weight() {
+        let mut rng = rand::thread_rng();
+        let pool = vec!["twintails".to_string(), "ponytail".to_string()];
+        let used = HashSet::new();
+        let excl: HashSet<&str> = ["twintails", "ponytail"].into_iter().collect();
+        assert_eq!(draw_unique(&pool, &used, &mut rng, None, Some(&excl), None), None);
+
+        let mut weights = HashMap::new();
+        weights.insert("twintails".to_string(), 0);
+        weights.insert("ponytail".to_string(), -2);
+        assert_eq!(
+            draw_unique(&pool, &used, &mut rng, Some(&weights), None, None),
+            None
+        );
+
+        let composite = vec!["latex_bodysuit, shiny_clothes".to_string()];
+        let comp_excl: HashSet<&str> = ["shiny_clothes"].into_iter().collect();
+        assert_eq!(
+            draw_unique(&composite, &used, &mut rng, None, Some(&comp_excl), None),
+            None
+        );
+    }
+
+    #[test]
+    fn compat_atom_matching_avoids_substring_false_positives() {
+        // 1. swimsuit must NOT trigger pants / shirt / collar gestures
+        let ctx_swim = RollContext {
+            attire_active: true,
+            outfit_tag: Some("swimsuit".into()),
+            ..RollContext::default()
+        };
+        let g = ctx_swim.exclusions_for("pose_and_action", "gestures").unwrap();
+        assert!(g.contains("pants_pull"));
+        assert!(g.contains("shirt_lift"));
+        assert!(g.contains("collar_tug"));
+        assert!(!g.contains("swimsuit_aside"));
+        assert!(!g.contains("one-piece_swimsuit_pull"));
+        // Even with footwear unchecked, swimsuit implies barefoot -> excludes shoe footjobs
+        assert!(g.contains("footjob_with_shoes"));
+
+        // 2. dress_shirt + jeans must NOT trigger dress_lift
+        let ctx_shirt = RollContext {
+            attire_active: true,
+            top_tag: Some("dress_shirt".into()),
+            bottom_tag: Some("jeans".into()),
+            ..RollContext::default()
+        };
+        let g = ctx_shirt.exclusions_for("pose_and_action", "gestures").unwrap();
+        assert!(g.contains("dress_lift"));
+        assert!(!g.contains("shirt_lift"));
+        assert!(!g.contains("collar_tug"));
+        assert!(!g.contains("pants_pull"));
+
+        // 3. no_shirt + sailor_bikini / hakama_pants must NOT falsely allow shirt/collar/skirt
+        let ctx_no_shirt = RollContext {
+            attire_active: true,
+            top_tag: Some("no_shirt".into()),
+            bottom_tag: Some("hakama_pants".into()),
+            ..RollContext::default()
+        };
+        let g = ctx_no_shirt.exclusions_for("pose_and_action", "gestures").unwrap();
+        assert!(g.contains("shirt_lift"));
+        assert!(g.contains("collar_tug"));
+        assert!(g.contains("skirt_lift"));
+
+        let ctx_sailor_bikini = RollContext {
+            attire_active: true,
+            outfit_tag: Some("sailor_bikini".into()),
+            ..RollContext::default()
+        };
+        let g = ctx_sailor_bikini.exclusions_for("pose_and_action", "gestures").unwrap();
+        assert!(g.contains("skirt_lift"));
+        assert!(g.contains("one-piece_swimsuit_pull"));
+        assert!(!g.contains("bikini_pull"));
+
+        // 4. tankini skips legwear & footwear; cutoff_jeans is shorts (allows thighhighs, allows shorts_pull)
+        let ctx_tankini = RollContext {
+            attire_active: true,
+            outfit_tag: Some("tankini".into()),
+            ..RollContext::default()
+        };
+        assert!(ctx_tankini.legwear_skip_reason().is_some());
+        assert!(ctx_tankini.footwear_skip_reason().is_some());
+
+        let ctx_cutoff = RollContext {
+            attire_active: true,
+            outfit_tag: Some("t-shirt, cutoff_jeans".into()),
+            ..RollContext::default()
+        };
+        assert!(ctx_cutoff.exclusions_for("attire_and_accessories", "legwear").is_none());
+        let g = ctx_cutoff.exclusions_for("pose_and_action", "gestures").unwrap();
+        assert!(!g.contains("shorts_pull"));
+        assert!(g.contains("pants_pull"));
+
+        // 5. nude excludes clothed postures & gestures
+        let ctx_nude = RollContext {
+            attire_active: true,
+            outfit_tag: Some("nude".into()),
+            ..RollContext::default()
+        };
+        let p = ctx_nude.exclusions_for("pose_and_action", "posture").unwrap();
+        assert!(p.contains("clothed_sex"));
+        assert!(p.contains("pantyshot"));
+        let g = ctx_nude.exclusions_for("pose_and_action", "gestures").unwrap();
+        assert!(g.contains("hand_in_pocket"));
+        assert!(g.contains("paizuri_over_clothes"));
+    }
+
+    #[test]
+    fn compiled_pool_both_and_filtered_empty_side() {
+        let mp: HashSet<String> = ["hug".into()].into_iter().collect();
+        let mut raw = make_raw(&["hug"], &["solo_nsfw"], &["hug"]);
+        let pool = CompiledPool::new(raw.clone(), &mp);
+        assert!(pool.merged_single.is_none());
+        assert_eq!(pool.select_pools(true, false), vec![&["solo_nsfw".to_string()][..]]);
+
+        raw.both = true;
+        let both_pool = CompiledPool::new(raw, &mp);
+        assert!(both_pool.merged_all.is_empty());
+        assert!(both_pool.merged_single.is_none());
+        assert_eq!(both_pool.select_pools(true, true).len(), 2);
+    }
+
+    #[test]
+    fn extra_draw_on_respects_compat_and_scene_multi_person_suppresses_solo() {
+        let dir = std::env::temp_dir().join(format!(
+            "drawbench_gacha_extra_mp_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let bank_json = r#"{
+            "hair": {
+                "hair_length": { "sfw": ["short_hair"] },
+                "hair_styles": {
+                    "sfw": ["ahoge", "twintails"],
+                    "extraDrawOn": ["ahoge"]
+                }
+            },
+            "scene_and_composition": {
+                "locations": {
+                    "sfw": ["crowded_street"],
+                    "multiPerson": ["crowded_street"]
+                }
+            }
+        }"#;
+        fs::write(dir.join(BANK_FILE_NAME), bank_json).unwrap();
+
+        let opts = GachaOptions {
+            repeat: 3,
+            allow_multi_person: true,
+            prefix_tags: "1girl, solo, masterpiece".into(),
+            hair_color: false,
+            selected_hair_length: "short_hair".into(),
+            hair_styles: true,
+            eyes: false,
+            face_and_expression: false,
+            ears_mode: NONE_CHOICE.into(),
+            selected_breasts_size: NONE_CHOICE.into(),
+            body_details: false,
+            attire_mode: NONE_CHOICE.into(),
+            legwear: false,
+            footwear: false,
+            no_shoes: false,
+            accessories: false,
+            action_mode: NONE_CHOICE.into(),
+            scene_mode: LOCATIONS_CHOICE.into(),
+            ..GachaOptions::default()
+        };
+        let res = roll(&opts, &dir);
+        assert!(res.ok);
+        for item in &res.items {
+            // ahoge triggers extra draw, but twintails is excluded by short_hair -> must NOT appear
+            assert!(item.tags.contains(&"ahoge".to_string()));
+            assert!(!item.tags.contains(&"twintails".to_string()));
+            // scene multiPerson suppresses 1girl & solo while keeping masterpiece
+            assert!(!item.tags.contains(&"1girl".to_string()));
+            assert!(!item.tags.contains(&"solo".to_string()));
+            assert!(item.tags.contains(&"masterpiece".to_string()));
+            assert!(item.tags.contains(&"crowded street".to_string()));
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }
