@@ -1,3 +1,4 @@
+use super::compat::RollContext;
 use super::models::*;
 use parking_lot::Mutex;
 use rand::Rng;
@@ -319,6 +320,13 @@ struct SlotSpec {
     is_ears: bool,
 }
 
+struct ActiveSlot<'a> {
+    spec: &'a SlotSpec,
+    fixed_tag: Option<&'a str>,
+    compiled: Option<&'a CompiledPool>,
+    pools: Vec<&'a [String]>,
+}
+
 fn bool_choice(enabled: bool) -> String {
     if enabled {
         RANDOM_CHOICE.into()
@@ -328,7 +336,7 @@ fn bool_choice(enabled: bool) -> String {
 }
 
 pub fn roll(options: &GachaOptions, engine_dir: &Path) -> GachaRunOutcome {
-    let slots = vec![
+    let appearance_slots = vec![
         SlotSpec {
             module: "hair",
             sub: "hair_color",
@@ -389,13 +397,9 @@ pub fn roll(options: &GachaOptions, engine_dir: &Path) -> GachaRunOutcome {
             choice: bool_choice(!options.character && options.body_details),
             is_ears: false,
         },
-        SlotSpec {
-            module: "attire_and_accessories",
-            sub: "accessories",
-            label: "配饰",
-            choice: bool_choice(options.accessories),
-            is_ears: false,
-        },
+    ];
+
+    let accessory_slots = vec![
         SlotSpec {
             module: "attire_and_accessories",
             sub: "legwear",
@@ -414,9 +418,17 @@ pub fn roll(options: &GachaOptions, engine_dir: &Path) -> GachaRunOutcome {
             },
             is_ears: false,
         },
+        SlotSpec {
+            module: "attire_and_accessories",
+            sub: "accessories",
+            label: "配饰",
+            choice: bool_choice(options.accessories),
+            is_ears: false,
+        },
     ];
 
-    let needs_modular = slots.iter().any(|s| !s.choice.is_empty())
+    let needs_modular = appearance_slots.iter().any(|s| !s.choice.is_empty())
+        || accessory_slots.iter().any(|s| !s.choice.is_empty())
         || !options.attire_mode.is_empty()
         || !options.action_mode.is_empty()
         || !options.scene_mode.is_empty();
@@ -461,22 +473,41 @@ pub fn roll(options: &GachaOptions, engine_dir: &Path) -> GachaRunOutcome {
         .and_then(|b| b.get_pool("characters", "character"))
         .map(|p| p.sfw_all.as_slice());
 
-    let mut active_slots = Vec::new();
-    for slot in &slots {
-        if slot.choice.is_empty() {
-            continue;
-        }
-        if slot.choice != RANDOM_CHOICE {
-            active_slots.push((slot, Some(slot.choice.as_str()), None, Vec::new()));
-            continue;
-        }
-        if let Some(compiled) = bank.get_pool(slot.module, slot.sub) {
-            let pools = compiled.select_pools(options.include_nsfw, options.allow_multi_person);
-            if !pools.is_empty() {
-                active_slots.push((slot, None, Some(compiled), pools));
+    fn collect_active<'a>(
+        specs: &'a [SlotSpec],
+        bank: &'a CompiledBank,
+        options: &GachaOptions,
+    ) -> Vec<ActiveSlot<'a>> {
+        let mut out = Vec::new();
+        for slot in specs {
+            if slot.choice.is_empty() {
+                continue;
+            }
+            if slot.choice != RANDOM_CHOICE {
+                out.push(ActiveSlot {
+                    spec: slot,
+                    fixed_tag: Some(slot.choice.as_str()),
+                    compiled: None,
+                    pools: Vec::new(),
+                });
+                continue;
+            }
+            if let Some(compiled) = bank.get_pool(slot.module, slot.sub) {
+                let pools = compiled.select_pools(options.include_nsfw, options.allow_multi_person);
+                if !pools.is_empty() {
+                    out.push(ActiveSlot {
+                        spec: slot,
+                        fixed_tag: None,
+                        compiled: Some(compiled),
+                        pools,
+                    });
+                }
             }
         }
+        out
     }
+    let active_appearance = collect_active(&appearance_slots, &bank, options);
+    let active_accessories = collect_active(&accessory_slots, &bank, options);
 
     let get_opt_pool = |active: bool, module: &str, sub: &str| {
         if !active {
@@ -535,7 +566,8 @@ pub fn roll(options: &GachaOptions, engine_dir: &Path) -> GachaRunOutcome {
 
     if artists.is_none()
         && characters.is_none()
-        && active_slots.is_empty()
+        && active_appearance.is_empty()
+        && active_accessories.is_empty()
         && !has_attire
         && !has_action
         && !has_scene
@@ -558,13 +590,43 @@ pub fn roll(options: &GachaOptions, engine_dir: &Path) -> GachaRunOutcome {
         log_lines: Vec<String>,
         drawn_tags: Vec<String>,
         has_multi_person_tag: bool,
+        ctx: RollContext,
     }
 
     impl RollState<'_> {
+        fn update_ctx(&mut self, module: &str, sub: &str, raw_tag: &str) {
+            match (module, sub) {
+                ("hair", "hair_length") => self.ctx.hair_length = Some(raw_tag.to_string()),
+                ("face_and_eyes", "eyes") => self.ctx.eye_tag = Some(raw_tag.to_string()),
+                ("body_parts", "breasts_size") => self.ctx.breasts_size = Some(raw_tag.to_string()),
+                ("attire_and_accessories", "outfits") => {
+                    self.ctx.outfit_tag = Some(raw_tag.to_string());
+                }
+                ("attire_and_accessories", "tops") => self.ctx.top_tag = Some(raw_tag.to_string()),
+                ("attire_and_accessories", "bottoms") => {
+                    self.ctx.bottom_tag = Some(raw_tag.to_string());
+                }
+                ("attire_and_accessories", "legwear") => {
+                    self.ctx.legwear_tag = Some(raw_tag.to_string());
+                }
+                ("attire_and_accessories", "footwear") => {
+                    self.ctx.footwear_tag = Some(raw_tag.to_string());
+                    if raw_tag.eq_ignore_ascii_case("no_shoes") {
+                        self.ctx.barefoot_effective = true;
+                    }
+                }
+                ("scene_and_composition", "locations" | "backgrounds") => {
+                    self.ctx.scene_tag = Some(raw_tag.to_string());
+                }
+                _ => {}
+            }
+        }
+
         fn record(&mut self, module: &str, sub: &str, label: &str, raw_tag: &str) {
             if raw_tag.is_empty() {
                 return;
             }
+            self.update_ctx(module, sub, raw_tag);
             add_used_tag(&mut self.used_ci, raw_tag);
             if self.bank.multi_person_ci.contains(&raw_tag.to_ascii_lowercase()) {
                 self.has_multi_person_tag = true;
@@ -573,6 +635,100 @@ pub fn roll(options: &GachaOptions, engine_dir: &Path) -> GachaRunOutcome {
             self.log_lines
                 .push(format!("[{module}.{sub}] {label}：{formatted}"));
             self.drawn_tags.push(formatted);
+        }
+
+        fn run_slots(
+            &mut self,
+            slots: &[ActiveSlot<'_>],
+            options: &GachaOptions,
+            rng: &mut impl Rng,
+        ) {
+            for active in slots {
+                let slot = active.spec;
+                if let Some(fixed) = active.fixed_tag {
+                    let lbl = format!("{}（指定）", slot.label);
+                    self.record(slot.module, slot.sub, &lbl, fixed);
+                    continue;
+                }
+                let Some(compiled) = active.compiled else {
+                    continue;
+                };
+                let pools = &active.pools;
+
+                if slot.module == "attire_and_accessories" && slot.sub == "legwear" {
+                    self.ctx.legwear_active = true;
+                    if let Some(reason) = self.ctx.legwear_skip_reason() {
+                        self.log_lines.push(format!(
+                            "[{}.{}] {}：已跳过（{reason}）",
+                            slot.module, slot.sub, slot.label
+                        ));
+                        continue;
+                    }
+                } else if slot.module == "attire_and_accessories" && slot.sub == "footwear" {
+                    if let Some(reason) = self.ctx.footwear_skip_reason() {
+                        self.ctx.barefoot_effective = true;
+                        self.log_lines.push(format!(
+                            "[{}.{}] {}：已跳过（{reason}）",
+                            slot.module, slot.sub, slot.label
+                        ));
+                        continue;
+                    }
+                }
+
+                let trigger_prob = if slot.is_ears {
+                    if options.ears_mode == EARS_RARE_CHOICE {
+                        compiled.config.rare_probability.unwrap_or(DEFAULT_EARS_RARE_PROB)
+                    } else {
+                        1.0
+                    }
+                } else {
+                    compiled.config.trigger_probability.unwrap_or(1.0)
+                };
+                if trigger_prob < 1.0 && rng.gen::<f64>() >= trigger_prob {
+                    continue;
+                }
+
+                let compat_exclusions = self.ctx.exclusions_for(slot.module, slot.sub);
+                let effective_pick = resolve_pick_count(&compiled.config, rng);
+                let total_draws = if pools.len() == 1 {
+                    effective_pick
+                } else {
+                    effective_pick.max(pools.len())
+                };
+
+                for k in 0..total_draws {
+                    let pool = pools[k % pools.len()];
+                    let raw_tag = draw_unique(
+                        pool,
+                        &self.used_ci,
+                        rng,
+                        compiled.weights_ci.as_ref(),
+                        compat_exclusions.as_ref(),
+                    );
+                    self.record(slot.module, slot.sub, slot.label, &raw_tag);
+
+                    if let Some(extra_set) = &compiled.extra_draw_on {
+                        if extra_set.contains(&raw_tag.to_ascii_lowercase()) {
+                            let merged_exclude: HashSet<String>;
+                            let extra_excl = if let Some(compat) = &compat_exclusions {
+                                merged_exclude = extra_set.union(compat).cloned().collect();
+                                Some(&merged_exclude)
+                            } else {
+                                Some(extra_set)
+                            };
+                            let extra = draw_unique(
+                                pool,
+                                &self.used_ci,
+                                rng,
+                                compiled.weights_ci.as_ref(),
+                                extra_excl,
+                            );
+                            let lbl = format!("{}（额外）", slot.label);
+                            self.record(slot.module, slot.sub, &lbl, &extra);
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -585,6 +741,7 @@ pub fn roll(options: &GachaOptions, engine_dir: &Path) -> GachaRunOutcome {
             log_lines: Vec::new(),
             drawn_tags: Vec::new(),
             has_multi_person_tag: false,
+            ctx: RollContext::default(),
         };
 
         for t in &prefix_list {
@@ -607,56 +764,12 @@ pub fn roll(options: &GachaOptions, engine_dir: &Path) -> GachaRunOutcome {
             state.record("characters", "character", "角色", &character);
         }
 
-        for (slot, fixed_tag, compiled_opt, pools) in &active_slots {
-            if let Some(fixed) = fixed_tag {
-                let lbl = format!("{}（指定）", slot.label);
-                state.record(slot.module, slot.sub, &lbl, fixed);
-                continue;
-            }
-            let Some(compiled) = compiled_opt else { continue };
-            let trigger_prob = if slot.is_ears {
-                if options.ears_mode == EARS_RARE_CHOICE {
-                    compiled.config.rare_probability.unwrap_or(DEFAULT_EARS_RARE_PROB)
-                } else {
-                    1.0
-                }
-            } else {
-                compiled.config.trigger_probability.unwrap_or(1.0)
-            };
-            if trigger_prob < 1.0 && rng.gen::<f64>() >= trigger_prob {
-                continue;
-            }
+        // 1. 人物外貌（发色/发长/发型/眼部/表情/兽耳/胸围/细节）
+        state.run_slots(&active_appearance, options, &mut rng);
 
-            let effective_pick = resolve_pick_count(&compiled.config, &mut rng);
-            let total_draws = if pools.len() == 1 {
-                effective_pick
-            } else {
-                effective_pick.max(pools.len())
-            };
-
-            for k in 0..total_draws {
-                let pool = pools[k % pools.len()];
-                let raw_tag =
-                    draw_unique(pool, &state.used_ci, &mut rng, compiled.weights_ci.as_ref(), None);
-                state.record(slot.module, slot.sub, slot.label, &raw_tag);
-
-                if let Some(extra_set) = &compiled.extra_draw_on {
-                    if extra_set.contains(&raw_tag.to_ascii_lowercase()) {
-                        let extra = draw_unique(
-                            pool,
-                            &state.used_ci,
-                            &mut rng,
-                            compiled.weights_ci.as_ref(),
-                            Some(extra_set),
-                        );
-                        let lbl = format!("{}（额外）", slot.label);
-                        state.record(slot.module, slot.sub, &lbl, &extra);
-                    }
-                }
-            }
-        }
-
+        // 2. 主服装（套装 或 上下装）
         if has_attire {
+            state.ctx.attire_active = true;
             let has_outfits = !outfits_lists.is_empty();
             let has_tb = !tops_lists.is_empty() || !bottoms_lists.is_empty();
             let mode = if options.attire_mode == RANDOM_CHOICE {
@@ -711,48 +824,8 @@ pub fn roll(options: &GachaOptions, engine_dir: &Path) -> GachaRunOutcome {
             }
         }
 
-        if has_action {
-            let has_posture = !posture_lists.is_empty();
-            let has_gestures = !gestures_lists.is_empty();
-            let mode = if options.action_mode == RANDOM_CHOICE {
-                if has_posture && has_gestures {
-                    if rng.gen_bool(0.5) {
-                        POSTURE_CHOICE
-                    } else {
-                        GESTURES_CHOICE
-                    }
-                } else if has_posture {
-                    POSTURE_CHOICE
-                } else {
-                    GESTURES_CHOICE
-                }
-            } else {
-                options.action_mode.as_str()
-            };
-
-            if mode == POSTURE_CHOICE && !posture_lists.is_empty() {
-                let pool = posture_lists[rng.gen_range(0..posture_lists.len())];
-                let tag = draw_unique(
-                    pool,
-                    &state.used_ci,
-                    &mut rng,
-                    posture_p.and_then(|p| p.weights_ci.as_ref()),
-                    None,
-                );
-                state.record("pose_and_action", "posture", "全身姿势", &tag);
-            } else if mode == GESTURES_CHOICE && !gestures_lists.is_empty() {
-                let pool = gestures_lists[rng.gen_range(0..gestures_lists.len())];
-                let tag = draw_unique(
-                    pool,
-                    &state.used_ci,
-                    &mut rng,
-                    gestures_p.and_then(|p| p.weights_ci.as_ref()),
-                    None,
-                );
-                state.record("pose_and_action", "gestures", "手势", &tag);
-            }
-        }
-
+        // 3. 提前决定场景（供鞋类兼容性检查，但最终输出仍放在动作之后）
+        let mut pending_scene: Option<(&'static str, &'static str, String)> = None;
         if has_scene {
             let has_loc = !locations_lists.is_empty();
             let has_bg = !backgrounds_lists.is_empty();
@@ -781,7 +854,11 @@ pub fn roll(options: &GachaOptions, engine_dir: &Path) -> GachaRunOutcome {
                     locations_p.and_then(|p| p.weights_ci.as_ref()),
                     None,
                 );
-                state.record("scene_and_composition", "locations", "地点环境", &tag);
+                if !tag.is_empty() {
+                    state.update_ctx("scene_and_composition", "locations", &tag);
+                    add_used_tag(&mut state.used_ci, &tag);
+                    pending_scene = Some(("locations", "地点环境", tag));
+                }
             } else if mode == BACKGROUNDS_CHOICE && !backgrounds_lists.is_empty() {
                 let pool = backgrounds_lists[rng.gen_range(0..backgrounds_lists.len())];
                 let tag = draw_unique(
@@ -791,8 +868,76 @@ pub fn roll(options: &GachaOptions, engine_dir: &Path) -> GachaRunOutcome {
                     backgrounds_p.and_then(|p| p.weights_ci.as_ref()),
                     None,
                 );
-                state.record("scene_and_composition", "backgrounds", "简单背景", &tag);
+                if !tag.is_empty() {
+                    state.update_ctx("scene_and_composition", "backgrounds", &tag);
+                    add_used_tag(&mut state.used_ci, &tag);
+                    pending_scene = Some(("backgrounds", "简单背景", tag));
+                }
             }
+        }
+
+        // 4. 穿搭附件（袜类/鞋类/配饰，感知主服装与场景）
+        state.run_slots(&active_accessories, options, &mut rng);
+
+        // 5. 动作（全身姿势 或 手势，感知胸围、主服装、袜类、鞋类）
+        if has_action {
+            let has_posture = !posture_lists.is_empty();
+            let has_gestures = !gestures_lists.is_empty();
+            let mode = if options.action_mode == RANDOM_CHOICE {
+                if has_posture && has_gestures {
+                    if rng.gen_bool(0.5) {
+                        POSTURE_CHOICE
+                    } else {
+                        GESTURES_CHOICE
+                    }
+                } else if has_posture {
+                    POSTURE_CHOICE
+                } else {
+                    GESTURES_CHOICE
+                }
+            } else {
+                options.action_mode.as_str()
+            };
+
+            if mode == POSTURE_CHOICE && !posture_lists.is_empty() {
+                let pool = posture_lists[rng.gen_range(0..posture_lists.len())];
+                let excl = state.ctx.exclusions_for("pose_and_action", "posture");
+                let tag = draw_unique(
+                    pool,
+                    &state.used_ci,
+                    &mut rng,
+                    posture_p.and_then(|p| p.weights_ci.as_ref()),
+                    excl.as_ref(),
+                );
+                state.record("pose_and_action", "posture", "全身姿势", &tag);
+            } else if mode == GESTURES_CHOICE && !gestures_lists.is_empty() {
+                let pool = gestures_lists[rng.gen_range(0..gestures_lists.len())];
+                let excl = state.ctx.exclusions_for("pose_and_action", "gestures");
+                let tag = draw_unique(
+                    pool,
+                    &state.used_ci,
+                    &mut rng,
+                    gestures_p.and_then(|p| p.weights_ci.as_ref()),
+                    excl.as_ref(),
+                );
+                state.record("pose_and_action", "gestures", "手势", &tag);
+            }
+        }
+
+        // 6. 写入场景词与明细（位于动作之后，符合自然 prompt 顺序）
+        if let Some((sub, label, raw_tag)) = pending_scene {
+            if state
+                .bank
+                .multi_person_ci
+                .contains(&raw_tag.to_ascii_lowercase())
+            {
+                state.has_multi_person_tag = true;
+            }
+            let formatted = format_tag(&raw_tag, state.replace_underscore);
+            state
+                .log_lines
+                .push(format!("[scene_and_composition.{sub}] {label}：{formatted}"));
+            state.drawn_tags.push(formatted);
         }
 
         let suppress_one_girl = options.allow_multi_person && state.has_multi_person_tag;
@@ -1176,6 +1321,135 @@ mod tests {
             r"@foo_\(bar\), 1girl, solo, alice \(wonderland\)"
         );
         assert_eq!(out1.items[0].prompt_text, out2.items[0].prompt_text);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn compat_rules_filter_hair_breasts_eyes_attire_and_gestures() {
+        let dir = std::env::temp_dir().join(format!(
+            "drawbench_gacha_compat_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let bank_json = r#"{
+            "hair": {
+                "hair_length": { "sfw": ["short_hair", "long_hair"] },
+                "hair_styles": { "sfw": ["twintails", "bob_cut"] }
+            },
+            "face_and_eyes": {
+                "eyes": { "sfw": ["closed_eyes"] },
+                "face_and_expression": { "sfw": ["glaring", ";)", "smile"] }
+            },
+            "body_parts": {
+                "breasts_size": { "sfw": ["small_breasts"] },
+                "details": { "sfw": ["cleavage", "bursting_breasts", "sweat"] }
+            },
+            "attire_and_accessories": {
+                "outfits": { "sfw": ["swimsuit"] },
+                "tops": { "sfw": ["t-shirt"] },
+                "bottoms": { "sfw": ["jeans"] },
+                "legwear": { "sfw": ["black_pantyhose", "socks"] },
+                "footwear": { "sfw": ["high_heels"] },
+                "accessories": { "sfw": ["hair_ribbon"] }
+            },
+            "pose_and_action": {
+                "posture": { "sfw": ["bouncing_breasts", "sitting"] },
+                "gestures": { "sfw": ["kimono_pull", "bikini_pull", "pantyhose_pull", "between_breasts", "waving"] }
+            },
+            "scene_and_composition": {
+                "locations": { "sfw": ["on_bed"] }
+            }
+        }"#;
+        fs::write(dir.join(BANK_FILE_NAME), bank_json).unwrap();
+
+        // Case 1: short_hair + small_breasts + closed_eyes + swimsuit -> skips legwear & footwear, picks valid hair/expr/details/gestures
+        let opts1 = GachaOptions {
+            repeat: 5,
+            prefix_tags: String::new(),
+            hair_color: false,
+            selected_hair_length: "short_hair".into(),
+            hair_styles: true,
+            eyes: true,
+            face_and_expression: true,
+            ears_mode: NONE_CHOICE.into(),
+            selected_breasts_size: "small_breasts".into(),
+            body_details: true,
+            attire_mode: OUTFITS_CHOICE.into(),
+            legwear: true,
+            footwear: true,
+            no_shoes: false,
+            accessories: true,
+            action_mode: GESTURES_CHOICE.into(),
+            scene_mode: LOCATIONS_CHOICE.into(),
+            ..GachaOptions::default()
+        };
+        let res1 = roll(&opts1, &dir);
+        assert!(res1.ok);
+        for item in &res1.items {
+            assert!(item.tags.contains(&"bob cut".to_string()));
+            assert!(!item.tags.contains(&"twintails".to_string()));
+            assert!(item.tags.contains(&"smile".to_string()));
+            assert!(!item.tags.contains(&"glaring".to_string()));
+            assert!(item.tags.contains(&"sweat".to_string()));
+            assert!(!item.tags.contains(&"cleavage".to_string()));
+            assert!(!item.tags.contains(&"black pantyhose".to_string()));
+            assert!(!item.tags.contains(&"socks".to_string()));
+            assert!(!item.tags.contains(&"high heels".to_string()));
+            assert!(item.tags.contains(&"waving".to_string()));
+            assert!(!item.tags.contains(&"kimono pull".to_string()));
+            assert!(!item.tags.contains(&"pantyhose pull".to_string()));
+            assert!(!item.tags.contains(&"between breasts".to_string()));
+            // Prompt order: outfit before accessories, action before scene
+            let idx_outfit = item.tags.iter().position(|t| t == "swimsuit").unwrap();
+            let idx_acc = item.tags.iter().position(|t| t == "hair ribbon").unwrap();
+            let idx_act = item.tags.iter().position(|t| t == "waving").unwrap();
+            let idx_scene = item.tags.iter().position(|t| t == "on bed").unwrap();
+            assert!(idx_outfit < idx_acc && idx_acc < idx_act && idx_act < idx_scene);
+            assert!(item.log_lines.iter().any(|l| l.contains("已跳过")));
+        }
+
+        // Case 2: long_hair + jeans + t-shirt + on_bed -> long_hair avoids bob_cut, jeans filters out pantyhose leaving socks, on_bed skips footwear
+        let opts2 = GachaOptions {
+            repeat: 5,
+            prefix_tags: String::new(),
+            hair_color: false,
+            selected_hair_length: "long_hair".into(),
+            hair_styles: true,
+            eyes: false,
+            face_and_expression: false,
+            ears_mode: NONE_CHOICE.into(),
+            selected_breasts_size: "small_breasts".into(),
+            body_details: false,
+            attire_mode: TOPS_BOTTOMS_CHOICE.into(),
+            legwear: true,
+            footwear: true,
+            no_shoes: false,
+            accessories: false,
+            action_mode: POSTURE_CHOICE.into(),
+            scene_mode: LOCATIONS_CHOICE.into(),
+            ..GachaOptions::default()
+        };
+        let res2 = roll(&opts2, &dir);
+        assert!(res2.ok);
+        for item in &res2.items {
+            assert!(item.tags.contains(&"twintails".to_string()));
+            assert!(!item.tags.contains(&"bob cut".to_string()));
+            assert!(item.tags.contains(&"socks".to_string()));
+            assert!(!item.tags.contains(&"black pantyhose".to_string()));
+            assert!(!item.tags.contains(&"high heels".to_string()));
+            assert!(item.tags.contains(&"sitting".to_string()));
+            assert!(!item.tags.contains(&"bouncing breasts".to_string()));
+        }
+
+        // Case 3: explicit no_shoes is preserved even on swimsuit/on_bed
+        let opts3 = GachaOptions {
+            no_shoes: true,
+            ..opts1
+        };
+        let res3 = roll(&opts3, &dir);
+        assert!(res3.ok);
+        assert!(res3.items[0].tags.contains(&"no shoes".to_string()));
 
         let _ = fs::remove_dir_all(&dir);
     }
