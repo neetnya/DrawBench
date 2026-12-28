@@ -269,7 +269,7 @@ impl RollContext {
         if self
             .breasts_size
             .as_deref()
-            .is_some_and(|b| b.eq_ignore_ascii_case("small_breasts"))
+            .is_some_and(|b| b.eq_ignore_ascii_case("loli"))
         {
             out.extend([
                 "bursting_breasts",
@@ -341,7 +341,7 @@ impl RollContext {
         if self
             .breasts_size
             .as_deref()
-            .is_some_and(|b| b.eq_ignore_ascii_case("small_breasts"))
+            .is_some_and(|b| b.eq_ignore_ascii_case("loli"))
         {
             out.extend([
                 "bouncing_breasts",
@@ -377,7 +377,7 @@ impl RollContext {
         if self
             .breasts_size
             .as_deref()
-            .is_some_and(|b| b.eq_ignore_ascii_case("small_breasts"))
+            .is_some_and(|b| b.eq_ignore_ascii_case("loli"))
         {
             out.extend([
                 "between_breasts",

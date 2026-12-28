@@ -257,11 +257,10 @@ pub fn get_combo_catalog(engine_dir: &Path) -> GachaComboCatalog {
         "absurdly_long_hair",
     ];
     let fallback_breasts = [
-        "small_breasts",
-        "breasts",
+        "loli",
+        "medium_breasts",
         "large_breasts",
         "huge_breasts",
-        "gigantic_breasts",
     ];
 
     let bank_path = engine_dir.join(BANK_FILE_NAME);
@@ -310,11 +309,10 @@ fn build_combo_list<S: AsRef<str>>(tags: &[S]) -> Vec<ComboOption> {
             "long_hair" => "长发",
             "very_long_hair" => "超长发",
             "absurdly_long_hair" => "极长发",
-            "small_breasts" => "贫乳",
-            "breasts" => "常规",
+            "loli" => "萝莉",
+            "medium_breasts" => "常规",
             "large_breasts" => "巨乳",
             "huge_breasts" => "爆乳",
-            "gigantic_breasts" => "超巨乳",
             _ => raw,
         };
         items.push(ComboOption {
@@ -1403,7 +1401,7 @@ mod tests {
                 "face_and_expression": { "sfw": ["glaring", ";)", "smile"] }
             },
             "body_parts": {
-                "breasts_size": { "sfw": ["small_breasts"] },
+                "breasts_size": { "sfw": ["loli"] },
                 "details": { "sfw": ["cleavage", "bursting_breasts", "sweat"] }
             },
             "attire_and_accessories": {
@@ -1424,7 +1422,7 @@ mod tests {
         }"#;
         fs::write(dir.join(BANK_FILE_NAME), bank_json).unwrap();
 
-        // Case 1: short_hair + small_breasts + closed_eyes + swimsuit -> skips legwear & footwear, picks valid hair/expr/details/gestures
+        // Case 1: short_hair + loli + closed_eyes + swimsuit -> skips legwear & footwear, picks valid hair/expr/details/gestures
         let opts1 = GachaOptions {
             repeat: 5,
             prefix_tags: String::new(),
@@ -1434,7 +1432,7 @@ mod tests {
             eyes: true,
             face_and_expression: true,
             ears_mode: NONE_CHOICE.into(),
-            selected_breasts_size: "small_breasts".into(),
+            selected_breasts_size: "loli".into(),
             body_details: true,
             attire_mode: OUTFITS_CHOICE.into(),
             legwear: true,
@@ -1480,7 +1478,7 @@ mod tests {
             eyes: false,
             face_and_expression: false,
             ears_mode: NONE_CHOICE.into(),
-            selected_breasts_size: "small_breasts".into(),
+            selected_breasts_size: "loli".into(),
             body_details: false,
             attire_mode: TOPS_BOTTOMS_CHOICE.into(),
             legwear: true,

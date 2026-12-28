@@ -42,7 +42,7 @@
       ],
       "nsfw": [],
       "weights": {
-        "short_hair": 5,
+        "short_hair": 2,
         "medium_hair": 6,
         "long_hair": 8,
         "very_long_hair": 3,
@@ -319,19 +319,17 @@
   "body_parts": {
     "breasts_size": {
       "sfw": [
-        "small_breasts",
-        "breasts",
+        "loli",
+        "medium_breasts",
         "large_breasts",
-        "huge_breasts",
-        "gigantic_breasts"
+        "huge_breasts"
       ],
       "nsfw": [],
       "weights": {
-        "breasts": 40,
-        "small_breasts": 28,
+        "medium_breasts": 40,
+        "loli": 28,
         "large_breasts": 16,
-        "huge_breasts": 4,
-        "gigantic_breasts": 2
+        "huge_breasts": 2
       }
     },
     "details": {
